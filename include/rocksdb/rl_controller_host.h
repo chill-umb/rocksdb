@@ -23,11 +23,12 @@
 // holding it. The job callback runs on RocksDB's background threads, without
 // the DB mutex, and must return quickly. Host methods must not throw.
 //
-// Loading. The host dlopens the plugin, creates it at the first measured
-// operation (n_w) and destroys it after the drain. It may dlclose only after
-// rl_controller_destroy has returned. If rl_controller_create returns
-// nullptr, the host logs it and runs with every multiplier 1 and the
-// configured L0 trigger, as native.
+// Loading. The host dlopens the plugin, checks its interface version
+// (kRLControllerInterfaceVersion, at the end of this file), creates it at the
+// first measured operation (n_w) and destroys it after the drain. It may
+// dlclose only after rl_controller_destroy has returned. If
+// rl_controller_create returns nullptr, the host logs it and runs with every
+// multiplier 1 and the configured L0 trigger, as native.
 
 #pragma once
 
@@ -55,6 +56,32 @@ struct RLHostOptions {
   int l0_trigger = 0;  // the configured level0_file_num_compaction_trigger
   int l0_slowdown_trigger = 0;  // level0_slowdown_writes_trigger (K_slow)
   int l0_stop_trigger = 0;      // level0_stop_writes_trigger
+  // The rest of the engine settings the propagation law reads (2026-11-04),
+  // as the DB sanitized them at open.
+  // soft_ and hard_pending_compaction_bytes_limit: the pending-bytes estimate
+  // at which writes are slowed and stopped.
+  uint64_t soft_pending_bytes_limit = 0;
+  uint64_t hard_pending_bytes_limit = 0;
+  // delayed_write_rate (bytes per second): the write controller's maximum
+  // delayed rate, the cap of every slowed rate (RLTreeSnapshot's
+  // delayed_write_rate never exceeds it).
+  uint64_t delayed_write_rate = 0;
+  int max_write_buffer_number = 0;
+  int min_write_buffer_number_to_merge = 0;
+  // target_file_size_base and _multiplier: a compaction's output file size
+  // at level i >= 1 is base * multiplier^(i-1).
+  uint64_t target_file_size_base = 0;
+  int target_file_size_multiplier = 0;
+  uint64_t max_compaction_bytes = 0;
+  // CompactionPri as an integer (3 = kMinOverlappingRatio).
+  int compaction_pri = 0;
+  bool dynamic_level_bytes = false;  // level_compaction_dynamic_level_bytes
+  // Background job slots (DBImpl::GetBGJobLimits): flushes, and compactions
+  // without and with RocksDB's compaction speed-up (RLTreeSnapshot's
+  // compaction_speedup).
+  int max_flushes = 0;
+  int max_compactions = 0;
+  int max_compactions_speedup = 0;
 };
 
 // One level of a snapshot.
@@ -68,6 +95,11 @@ struct RLLevelSnapshot {
   int num_files_compacting = 0;
   double score = 0;               // RocksDB's compaction score
   uint64_t due_since_micros = 0;  // when the score last reached 1; 0 if below
+  // Bytes of the level's files whose user-key range meets no file of the
+  // next level (the head of kMinOverlappingRatio's order; such a pick is a
+  // trivial move). 0 at L0 and at the last level. The value of the property
+  // rocksdb.rl-zero-overlap-bytes and of the host log's h records' "zo".
+  uint64_t zero_overlap_bytes = 0;
 };
 
 // The tree as of the last score computation, except the fields marked
@@ -97,6 +129,37 @@ struct RLTreeSnapshot {
   int l0_trigger = 0;
   // Live: the write controller is stopping writes.
   bool write_stopped = false;
+  // Live: the write controller is slowing writes, and its delayed rate in
+  // bytes per second. The rate is a state RocksDB carries across delay
+  // episodes (ColumnFamilyData::RecalculateWriteStallConditions): it is the
+  // rate in force while write_delayed holds, and otherwise the one the next
+  // delay starts from. Never above RLHostOptions::delayed_write_rate.
+  bool write_delayed = false;
+  uint64_t delayed_write_rate = 0;
+  // Live: RocksDB is speeding compaction up (WriteController::
+  // NeedSpeedupCompaction: writes stopped or delayed, or a column family's
+  // speed-up condition), so RLHostOptions::max_compactions_speedup slots
+  // apply, else max_compactions.
+  bool compaction_speedup = false;
+};
+
+// One SST file of a level (RLControllerHost::Files).
+struct RLFileMeta {
+  uint64_t number = 0;  // the file number
+  uint64_t bytes = 0;   // the file's size
+  // The smallest and largest user keys, in the column family's comparator
+  // order (bytewise in db_bench).
+  std::string smallest;
+  std::string largest;
+  bool being_compacted = false;
+  // The files of the next level whose user-key ranges meet this one (both
+  // ends included), as indices [next_begin, next_end) into that level's
+  // vector, and their bytes; next_begin == next_end and 0 when none, and at
+  // the last level. Every level from L1 down is sorted by key with no two
+  // files overlapping, so the met files are always one contiguous run.
+  int next_begin = 0;
+  int next_end = 0;
+  uint64_t next_overlap_bytes = 0;
 };
 
 // Operation tickers. The operation count of PATHWAYS §1.1 is total().
@@ -157,6 +220,12 @@ struct RLJobRecord {
   uint64_t s = 0;         // input bytes at the start level
   uint64_t o = 0;         // input bytes at the output level
   uint64_t x = 0;         // output bytes, at the end; a flush's file bytes
+  // Input files at the start and the output level, and output files written
+  // at the end (a flush's files created; 0 for a trivial move, which writes
+  // none).
+  int s_files = 0;
+  int o_files = 0;
+  int x_files = 0;
   uint64_t op = 0;        // operation count when the record was made
   uint64_t t_micros = 0;  // steady_clock microseconds, the same
   // When the start level's score last reached 1 before the job was picked;
@@ -187,6 +256,13 @@ class RLControllerHost {
 
   // The cumulative foreground-step counters, read now (D-23, D-24).
   virtual RLStepCounts StepCounts() const = 0;
+
+  // Every SST file of the current version, one vector per level (num_levels
+  // vectors): L0 newest first, as RocksDB keeps it, every other level by
+  // key. Read now, from the version current at the call; it pins that
+  // version for the call and takes the DB mutex only briefly to do so.
+  // O(files log files); for a decision, not for every snapshot.
+  virtual void Files(std::vector<std::vector<RLFileMeta>>* out) const = 0;
 
   // Replaces the job callback; an empty function removes it. It waits for a
   // call of the previous callback that is still running, and destroys the
@@ -220,6 +296,17 @@ class RLControllerHost {
 using RLControllerCreateFn = void* (*)(RLControllerHost* host,
                                        const char* config_path);
 using RLControllerDestroyFn = void (*)(void* controller);
+using RLControllerInterfaceVersionFn = int (*)();
+
+// The version of this interface. Every struct above and RLControllerHost's
+// virtual table cross the boundary, so the host and the plugin must be built
+// from the same header: the plugin returns the value it was compiled with
+// from rl_controller_interface_version(), and the host refuses a library
+// that lacks the entry point or returns another value. Raise it whenever a
+// struct or a method above changes. 2 (2026-11-04): the law's engine
+// settings, the zero-overlap bytes, the write-delay state, job file counts
+// and Files().
+constexpr int kRLControllerInterfaceVersion = 2;
 
 }  // namespace ROCKSDB_NAMESPACE
 
@@ -235,4 +322,8 @@ void* rl_controller_create(ROCKSDB_NAMESPACE::RLControllerHost* host,
 // Stops the controller's thread, closes its logs and frees it. The
 // controller makes no host call after this returns.
 void rl_controller_destroy(void* controller);
+
+// kRLControllerInterfaceVersion as the plugin was compiled. The host calls
+// it before rl_controller_create.
+int rl_controller_interface_version();
 }

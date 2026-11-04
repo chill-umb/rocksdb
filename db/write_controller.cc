@@ -76,7 +76,7 @@ uint64_t WriteController::GetDelay(SystemClock* clock, uint64_t num_bytes) {
     // Refill based on time interval plus any extra elapsed
     uint64_t elapsed = time_now - next_refill_time_ + kMicrosPerRefill;
     credit_in_bytes_ += static_cast<uint64_t>(
-        1.0 * elapsed / kMicrosPerSecond * delayed_write_rate_ + 0.999999);
+        1.0 * elapsed / kMicrosPerSecond * delayed_write_rate() + 0.999999);
     next_refill_time_ = time_now + kMicrosPerRefill;
 
     if (credit_in_bytes_ >= num_bytes) {
@@ -90,7 +90,7 @@ uint64_t WriteController::GetDelay(SystemClock* clock, uint64_t num_bytes) {
   assert(num_bytes > credit_in_bytes_);
   uint64_t bytes_over_budget = num_bytes - credit_in_bytes_;
   uint64_t needed_delay = static_cast<uint64_t>(
-      1.0 * bytes_over_budget / delayed_write_rate_ * kMicrosPerSecond);
+      1.0 * bytes_over_budget / delayed_write_rate() * kMicrosPerSecond);
 
   credit_in_bytes_ = 0;
   next_refill_time_ += needed_delay;

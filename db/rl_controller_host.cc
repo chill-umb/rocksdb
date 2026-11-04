@@ -62,6 +62,59 @@ RLStepCounts RLReadStepCounts(const Statistics& stats) {
   return counts;
 }
 
+Status RLReadHostOptions(DB* db, RLHostOptions* out) {
+  // A plain DB: checked in Debug builds only, since the Release library is
+  // built without RTTI (USE_RTTI=AUTO), where dynamic_cast does not compile.
+  auto* impl = static_cast_with_check<DBImpl>(db->GetRootDB());
+  const Options options = db->GetOptions();
+  if (options.num_levels < 1 ||
+      options.num_levels > RLReadCounters::kMaxLevels) {
+    return Status::NotSupported("RLControllerHost: num_levels outside [1, " +
+                                std::to_string(RLReadCounters::kMaxLevels) +
+                                "]");
+  }
+  RLHostOptions o;
+  o.num_levels = options.num_levels;
+  o.level_multiplier = options.max_bytes_for_level_multiplier;
+  // One entry per level, the only ones RocksDB reads: the default vector has
+  // seven entries whatever num_levels is, and a missing entry means 1.
+  o.level_multiplier_additional =
+      options.max_bytes_for_level_multiplier_additional;
+  o.level_multiplier_additional.resize(options.num_levels, 1);
+  o.base_level_bytes = options.max_bytes_for_level_base;
+  o.write_buffer_size = options.write_buffer_size;
+  o.l0_trigger = options.level0_file_num_compaction_trigger;
+  o.l0_slowdown_trigger = options.level0_slowdown_writes_trigger;
+  o.l0_stop_trigger = options.level0_stop_writes_trigger;
+  o.soft_pending_bytes_limit = options.soft_pending_compaction_bytes_limit;
+  o.hard_pending_bytes_limit = options.hard_pending_compaction_bytes_limit;
+  o.max_write_buffer_number = options.max_write_buffer_number;
+  o.min_write_buffer_number_to_merge = options.min_write_buffer_number_to_merge;
+  o.target_file_size_base = options.target_file_size_base;
+  o.target_file_size_multiplier = options.target_file_size_multiplier;
+  o.max_compaction_bytes = options.max_compaction_bytes;
+  o.compaction_pri = static_cast<int>(options.compaction_pri);
+  o.dynamic_level_bytes = options.level_compaction_dynamic_level_bytes;
+  {
+    // The write controller's cap: the sanitized delayed_write_rate (0 at
+    // open means the rate limiter's rate, else 16 MiB/s), changed only by
+    // SetDBOptions, under the mutex.
+    InstrumentedMutexLock lock(impl->mutex());
+    o.delayed_write_rate = impl->write_controller().max_delayed_write_rate();
+  }
+  const auto free_limits = DBImpl::GetBGJobLimits(
+      options.max_background_flushes, options.max_background_compactions,
+      options.max_background_jobs, /*parallelize_compactions=*/false);
+  const auto speedup_limits = DBImpl::GetBGJobLimits(
+      options.max_background_flushes, options.max_background_compactions,
+      options.max_background_jobs, /*parallelize_compactions=*/true);
+  o.max_flushes = free_limits.max_flushes;
+  o.max_compactions = free_limits.max_compactions;
+  o.max_compactions_speedup = speedup_limits.max_compactions;
+  *out = std::move(o);
+  return Status::OK();
+}
+
 namespace {
 
 void AppendField(std::string* line, const char* key, uint64_t value) {
@@ -85,6 +138,82 @@ const std::string& TickerName(Tickers ticker) {
   static const std::map<uint32_t, std::string> names(TickersNameMap.begin(),
                                                      TickersNameMap.end());
   return names.at(ticker);
+}
+
+// A stamp's "options": RLHostOptions' fields under their own names.
+void AppendOptions(std::string* line, const RLHostOptions& o) {
+  char buffer[32];
+  snprintf(buffer, sizeof(buffer), "%.17g", o.level_multiplier);
+  line->append(",\"options\":{\"num_levels\":")
+      .append(std::to_string(o.num_levels))
+      .append(",\"level_multiplier\":")
+      .append(buffer)
+      .append(",\"level_multiplier_additional\":[");
+  for (size_t i = 0; i < o.level_multiplier_additional.size(); ++i) {
+    line->append(i == 0 ? "" : ",")
+        .append(std::to_string(o.level_multiplier_additional[i]));
+  }
+  line->append("]");
+  const std::pair<const char*, uint64_t> fields[] = {
+      {"base_level_bytes", o.base_level_bytes},
+      {"write_buffer_size", o.write_buffer_size},
+      {"l0_trigger", static_cast<uint64_t>(o.l0_trigger)},
+      {"l0_slowdown_trigger", static_cast<uint64_t>(o.l0_slowdown_trigger)},
+      {"l0_stop_trigger", static_cast<uint64_t>(o.l0_stop_trigger)},
+      {"soft_pending_bytes_limit", o.soft_pending_bytes_limit},
+      {"hard_pending_bytes_limit", o.hard_pending_bytes_limit},
+      {"delayed_write_rate", o.delayed_write_rate},
+      {"max_write_buffer_number",
+       static_cast<uint64_t>(o.max_write_buffer_number)},
+      {"min_write_buffer_number_to_merge",
+       static_cast<uint64_t>(o.min_write_buffer_number_to_merge)},
+      {"target_file_size_base", o.target_file_size_base},
+      {"target_file_size_multiplier",
+       static_cast<uint64_t>(o.target_file_size_multiplier)},
+      {"max_compaction_bytes", o.max_compaction_bytes},
+      {"compaction_pri", static_cast<uint64_t>(o.compaction_pri)},
+      {"dynamic_level_bytes", o.dynamic_level_bytes ? 1u : 0u},
+      {"max_flushes", static_cast<uint64_t>(o.max_flushes)},
+      {"max_compactions", static_cast<uint64_t>(o.max_compactions)},
+      {"max_compactions_speedup",
+       static_cast<uint64_t>(o.max_compactions_speedup)},
+  };
+  for (const auto& field : fields) {
+    AppendField(line, field.first, field.second);
+  }
+  line->append("}");
+}
+
+// The write controller's state (RLTreeSnapshot's live fields), read without
+// the DB mutex: the stop and delay counts and the rate are atomic.
+struct WriteState {
+  bool stopped = false;
+  bool delayed = false;
+  bool speedup = false;
+  uint64_t rate = 0;
+};
+
+WriteState ReadWriteState(DBImpl* impl) {
+  const WriteController& wc = impl->write_controller();
+  WriteState state;
+  state.stopped = wc.IsStopped();
+  state.delayed = wc.NeedsDelay();
+  state.speedup = wc.NeedSpeedupCompaction();
+  state.rate = wc.delayed_write_rate();
+  return state;
+}
+
+// A merge's input files at the start and the output level (CompactionJobInfo's
+// rl_ fields, counted with its S and O) and, at the end, the files written.
+void AppendJobFiles(std::string* line, const CompactionJobInfo& info,
+                    bool end) {
+  AppendField(line, "sn",
+              static_cast<uint64_t>(info.rl_start_level_input_files));
+  AppendField(line, "on",
+              static_cast<uint64_t>(info.rl_output_level_input_files));
+  if (end) {
+    AppendField(line, "xn", info.stats.num_output_files);
+  }
 }
 
 }  // namespace
@@ -177,6 +306,7 @@ void RLHostLog::PollSnapshots() {
     AppendField(&line, "t_us", CompactionPressureObserver::NowMicros());
     AppendField(&line, "op", op);
     AppendSteps(&line);
+    AppendField(&line, "bw", statistics_->getTickerCount(BYTES_WRITTEN));
     WriteLine(line);
     last = op;
   }
@@ -200,6 +330,10 @@ void RLHostLog::HSample(DB* db, const char* cause, int job_id) {
   if (!db->GetProperty(DB::Properties::kRLZeroOverlapBytes, &zo)) {
     write_failed_ = true;
   }
+  // The write controller after the install: the stall conditions are
+  // recalculated when the install's SuperVersion is, before this callback.
+  const WriteState ws =
+      ReadWriteState(static_cast_with_check<DBImpl>(db->GetRootDB()));
   std::string line = Begin("h");
   line.append(",\"cause\":\"").append(cause).append("\"");
   AppendField(&line, "job", static_cast<uint64_t>(job_id));
@@ -207,6 +341,12 @@ void RLHostLog::HSample(DB* db, const char* cause, int job_id) {
   AppendField(&line, "op", RLOperationCount(*statistics_));
   AppendField(&line, "h", h);
   line.append(",\"zo\":[").append(zo).append("]");
+  AppendField(&line, "kw", statistics_->getTickerCount(NUMBER_KEYS_WRITTEN));
+  AppendField(&line, "bw", statistics_->getTickerCount(BYTES_WRITTEN));
+  AppendField(&line, "ws", ws.stopped ? 1 : 0);
+  AppendField(&line, "wd", ws.delayed ? 1 : 0);
+  AppendField(&line, "dr", ws.rate);
+  AppendField(&line, "sp", ws.speedup ? 1 : 0);
   WriteLine(line);
 }
 
@@ -230,6 +370,7 @@ void RLHostLog::JobRecord(const CompactionJobInfo& info, bool end) {
     AppendField(&line, "ok", info.status.ok() ? 1 : 0);
   }
   AppendSteps(&line);
+  AppendJobFiles(&line, info, end);
   WriteLine(line);
 }
 
@@ -291,6 +432,10 @@ Status RLHostLog::Stamp(DB* db, const std::string& name,
       db_stats.count("db.user_write_stall_micros") == 0) {
     write_failed_ = true;
   }
+  RLHostOptions options;
+  if (!RLReadHostOptions(db, &options).ok()) {
+    write_failed_ = true;
+  }
   std::string line = Begin("stamp");
   line.append(",\"name\":\"").append(name).append("\"");
   AppendField(&line, "t_us", CompactionPressureObserver::NowMicros());
@@ -321,7 +466,9 @@ Status RLHostLog::Stamp(DB* db, const std::string& name,
         .append(std::to_string(
             statistics_->getTickerCount(TickersNameMap[i].first)));
   }
-  line.append("}").append(extra);
+  line.append("}");
+  AppendOptions(&line, options);
+  line.append(extra);
   WriteLine(line);
   return write_failed_ ? Status::IOError("RLHostLog: a record was lost")
                        : Status::OK();
@@ -342,26 +489,10 @@ Status RLControllerHostImpl::Attach(DB* db) {
   // A plain DB: checked in Debug builds only, since the Release library is
   // built without RTTI (USE_RTTI=AUTO), where dynamic_cast does not compile.
   auto* impl = static_cast_with_check<DBImpl>(db->GetRootDB());
-  // `Options` alone names RLControllerHost::Options() in this class.
-  const ROCKSDB_NAMESPACE::Options options = db->GetOptions();
-  if (options.num_levels < 1 ||
-      options.num_levels > RLReadCounters::kMaxLevels) {
-    return Status::NotSupported("RLControllerHost: num_levels outside [1, " +
-                                std::to_string(RLReadCounters::kMaxLevels) +
-                                "]");
+  Status s = RLReadHostOptions(db, &options_);
+  if (!s.ok()) {
+    return s;
   }
-  options_.num_levels = options.num_levels;
-  options_.level_multiplier = options.max_bytes_for_level_multiplier;
-  // One entry per level, the only ones RocksDB reads: the default vector has
-  // seven entries whatever num_levels is, and a missing entry means 1.
-  options_.level_multiplier_additional =
-      options.max_bytes_for_level_multiplier_additional;
-  options_.level_multiplier_additional.resize(options.num_levels, 1);
-  options_.base_level_bytes = options.max_bytes_for_level_base;
-  options_.write_buffer_size = options.write_buffer_size;
-  options_.l0_trigger = options.level0_file_num_compaction_trigger;
-  options_.l0_slowdown_trigger = options.level0_slowdown_writes_trigger;
-  options_.l0_stop_trigger = options.level0_stop_writes_trigger;
   db_ = db;
   db_impl_ = impl;
   cfd_ =
@@ -407,7 +538,11 @@ std::shared_ptr<const RLTreeSnapshot> RLControllerHostImpl::Snapshot() const {
     snapshot->active_memtable_bytes =
         static_cast_with_check<MemTable>(sv->mem)->ApproximateMemoryUsageFast();
     db_impl_->ReturnAndCleanupSuperVersion(cfd_, sv);
-    snapshot->write_stopped = db_impl_->write_controller().IsStopped();
+    const WriteState ws = ReadWriteState(db_impl_);
+    snapshot->write_stopped = ws.stopped;
+    snapshot->write_delayed = ws.delayed;
+    snapshot->delayed_write_rate = ws.rate;
+    snapshot->compaction_speedup = ws.speedup;
   }
   return snapshot;
 }
@@ -446,6 +581,67 @@ void RLControllerHostImpl::ReadCounters(
 RLStepCounts RLControllerHostImpl::StepCounts() const {
   return statistics_ == nullptr ? RLStepCounts()
                                 : RLReadStepCounts(*statistics_);
+}
+
+void RLControllerHostImpl::Files(
+    std::vector<std::vector<RLFileMeta>>* out) const {
+  out->assign(options_.num_levels, {});
+  if (db_impl_ == nullptr) {
+    return;
+  }
+  // The SuperVersion pins its version; a file's number, size and keys never
+  // change, so they are read without the DB mutex.
+  SuperVersion* sv = db_impl_->GetAndRefSuperVersion(cfd_);
+  const VersionStorageInfo* vstorage = sv->current->storage_info();
+  const Comparator* ucmp = cfd_->user_comparator();
+  const int levels = std::min(options_.num_levels, vstorage->num_levels());
+  for (int level = 0; level < levels; ++level) {
+    const std::vector<FileMetaData*>& files = vstorage->LevelFiles(level);
+    std::vector<RLFileMeta>& row = (*out)[level];
+    row.resize(files.size());
+    for (size_t k = 0; k < files.size(); ++k) {
+      row[k].number = files[k]->fd.GetNumber();
+      row[k].bytes = files[k]->fd.GetFileSize();
+      row[k].smallest = files[k]->smallest.user_key().ToString();
+      row[k].largest = files[k]->largest.user_key().ToString();
+    }
+  }
+  {
+    // being_compacted is written under the mutex: one pass of flag reads.
+    InstrumentedMutexLock lock(db_impl_->mutex());
+    for (int level = 0; level < levels; ++level) {
+      const std::vector<FileMetaData*>& files = vstorage->LevelFiles(level);
+      for (size_t k = 0; k < files.size(); ++k) {
+        (*out)[level][k].being_compacted = files[k]->being_compacted;
+      }
+    }
+  }
+  db_impl_->ReturnAndCleanupSuperVersion(cfd_, sv);
+
+  // The next level is sorted by key with disjoint files, so the files that
+  // meet [smallest, largest] (both ends included, as rl-zero-overlap-bytes)
+  // run from the first whose largest key is >= smallest to the last whose
+  // smallest key is <= largest.
+  for (int level = 0; level + 1 < levels; ++level) {
+    const std::vector<RLFileMeta>& next = (*out)[level + 1];
+    std::vector<uint64_t> prefix(next.size() + 1, 0);
+    for (size_t k = 0; k < next.size(); ++k) {
+      prefix[k + 1] = prefix[k] + next[k].bytes;
+    }
+    for (RLFileMeta& file : (*out)[level]) {
+      const auto begin = std::partition_point(
+          next.begin(), next.end(), [&](const RLFileMeta& g) {
+            return ucmp->CompareWithoutTimestamp(g.largest, file.smallest) < 0;
+          });
+      const auto end =
+          std::partition_point(begin, next.end(), [&](const RLFileMeta& g) {
+            return ucmp->CompareWithoutTimestamp(g.smallest, file.largest) <= 0;
+          });
+      file.next_begin = static_cast<int>(begin - next.begin());
+      file.next_end = static_cast<int>(end - next.begin());
+      file.next_overlap_bytes = prefix[file.next_end] - prefix[file.next_begin];
+    }
+  }
 }
 
 void RLControllerHostImpl::SetJobCallback(
@@ -531,6 +727,9 @@ RLJobRecord RLControllerHostImpl::CompactionRecord(
   record.s = info.rl_start_level_input_bytes;
   record.o = info.rl_output_level_input_bytes;
   record.x = end ? info.stats.total_output_bytes : 0;
+  record.s_files = info.rl_start_level_input_files;
+  record.o_files = info.rl_output_level_input_files;
+  record.x_files = end ? static_cast<int>(info.stats.num_output_files) : 0;
   record.op = statistics_ == nullptr ? 0 : RLOperationCount(*statistics_);
   record.t_micros = CompactionPressureObserver::NowMicros();
   record.due_since_micros = info.rl_start_level_due_since_micros;
@@ -546,6 +745,7 @@ void RLControllerHostImpl::OnTableFileCreated(
   }
   std::lock_guard<std::mutex> lock(jobs_mu_);
   flush_bytes_[info.job_id] += info.file_size;
+  flush_files_[info.job_id] += 1;
 }
 
 void RLControllerHostImpl::OnFlushCompleted(DB* /*db*/,
@@ -562,6 +762,11 @@ void RLControllerHostImpl::OnFlushCompleted(DB* /*db*/,
     if (it != flush_bytes_.end()) {
       record.x = it->second;
       flush_bytes_.erase(it);
+    }
+    const auto files = flush_files_.find(info.job_id);
+    if (files != flush_files_.end()) {
+      record.x_files = files->second;
+      flush_files_.erase(files);
     }
   }
   record.op = statistics_ == nullptr ? 0 : RLOperationCount(*statistics_);
@@ -621,6 +826,21 @@ Status RLControllerPlugin::Load(const std::string& path,
     dlclose(library);
     return Status::InvalidArgument(
         path + " lacks rl_controller_create or rl_controller_destroy");
+  }
+  // A plugin built against another version of the header would read and
+  // call the host through the wrong layout.
+  auto version = reinterpret_cast<RLControllerInterfaceVersionFn>(
+      dlsym(library, "rl_controller_interface_version"));
+  const int built = version == nullptr ? 0 : version();
+  if (built != kRLControllerInterfaceVersion) {
+    dlclose(library);
+    return Status::InvalidArgument(
+        path + " was built against controller interface " +
+        (version == nullptr
+             ? std::string("1 (no rl_controller_interface_version)")
+             : std::to_string(built)) +
+        "; this host is " + std::to_string(kRLControllerInterfaceVersion) +
+        ": rebuild the plugin");
   }
   void* controller = create(host, config_path.c_str());
   result->reset(new RLControllerPlugin(library, destroy, controller));

@@ -4953,8 +4953,10 @@ void DBImpl::BuildCompactionJobInfo(
           static_cast<int>(i), file_number, fmd->oldest_blob_file_number});
       if (i == 0) {
         compaction_job_info->rl_start_level_input_bytes += desc.GetFileSize();
+        ++compaction_job_info->rl_start_level_input_files;
       } else if (c->level(i) == c->output_level()) {
         compaction_job_info->rl_output_level_input_bytes += desc.GetFileSize();
+        ++compaction_job_info->rl_output_level_input_files;
       }
     }
   }

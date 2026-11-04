@@ -502,6 +502,109 @@ TEST_F(RLControllerHostTest, StampCarriesCountersTickersAndStall) {
   EXPECT_GT(levels[0][static_cast<int>(RLReadCounter::kReopenNanos)], 0u);
 }
 
+// 2026-11-04: merge records count their input files per level and, at the
+// end, the files they wrote; a trivial move writes none.
+TEST_F(RLControllerHostTest, MergeRecordsCountTheirFiles) {
+  OpenWithHostLog(BaseOptions());
+  WriteKeys(0, 200);
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+  for (int round = 0; round < 3; ++round) {
+    WriteKeys(round * 50, round * 50 + 80);  // overlapping L0 files
+    ASSERT_OK(Flush());
+  }
+  ASSERT_EQ("3,1", FilesPerLevel());
+
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr, nullptr,
+                                        /*disallow_trivial_move=*/true));
+  const std::string end = Records("job_end").back();
+  const std::string begin = JobRecord("job_begin", Field(end, "job"));
+  for (const auto& line : {begin, end}) {
+    SCOPED_TRACE(line);
+    EXPECT_EQ(0u, Field(line, "start_level"));
+    EXPECT_EQ(3u, Field(line, "sn"));
+    EXPECT_EQ(1u, Field(line, "on"));
+  }
+  EXPECT_EQ(static_cast<uint64_t>(NumTableFilesAtLevel(1)), Field(end, "xn"));
+  EXPECT_EQ(std::string::npos, begin.find("\"xn\":"));
+
+  // A trivial move: one input file at the start level, nothing written.
+  WriteKeys(1000, 1050);
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+  const std::string moved = Records("job_end").back();
+  SCOPED_TRACE(moved);
+  EXPECT_EQ(1u, Field(moved, "trivial"));
+  EXPECT_EQ(1u, Field(moved, "sn"));
+  EXPECT_EQ(0u, Field(moved, "on"));
+  EXPECT_EQ(0u, Field(moved, "xn"));
+}
+
+// 2026-11-04: every stamp carries the run's options, the values the
+// controller host gives the plugin (RLReadHostOptions).
+TEST_F(RLControllerHostTest, StampCarriesTheRunsOptions) {
+  Options options = BaseOptions();
+  options.soft_pending_compaction_bytes_limit = 3ull << 30;
+  options.hard_pending_compaction_bytes_limit = 7ull << 30;
+  options.delayed_write_rate = 5 << 20;
+  options.target_file_size_base = 3 << 20;
+  options.max_background_jobs = 8;
+  OpenWithHostLog(options);
+  ASSERT_OK(Put(Key(1), "v"));
+  ASSERT_OK(host_log_->Stamp(db_.get(), "measure_start"));
+  const std::string stamp = Records("stamp").back();
+  SCOPED_TRACE(stamp);
+  ASSERT_NE(std::string::npos, stamp.find("\"options\":{"));
+  RLHostOptions o;
+  ASSERT_OK(RLReadHostOptions(db_.get(), &o));
+  EXPECT_EQ(3ull << 30, o.soft_pending_bytes_limit);
+  EXPECT_EQ(o.soft_pending_bytes_limit,
+            Field(stamp, "soft_pending_bytes_limit"));
+  EXPECT_EQ(o.hard_pending_bytes_limit,
+            Field(stamp, "hard_pending_bytes_limit"));
+  EXPECT_EQ(5u << 20, Field(stamp, "delayed_write_rate"));
+  EXPECT_EQ(3u << 20, Field(stamp, "target_file_size_base"));
+  EXPECT_EQ(o.max_compaction_bytes, Field(stamp, "max_compaction_bytes"));
+  EXPECT_EQ(4u, Field(stamp, "num_levels"));
+  EXPECT_EQ(static_cast<uint64_t>(o.l0_slowdown_trigger),
+            Field(stamp, "l0_slowdown_trigger"));
+  EXPECT_EQ(2u, Field(stamp, "max_flushes"));
+  EXPECT_EQ(1u, Field(stamp, "max_compactions"));
+  EXPECT_EQ(6u, Field(stamp, "max_compactions_speedup"));
+  EXPECT_EQ(static_cast<uint64_t>(options.compaction_pri),
+            Field(stamp, "compaction_pri"));
+  EXPECT_EQ(0u, Field(stamp, "dynamic_level_bytes"));
+}
+
+// 2026-11-04: h records carry the keys and bytes written and the write
+// controller's state; snaps carry the bytes written.
+TEST_F(RLControllerHostTest, HAndSnapRecordsCarryTheWriteState) {
+  OpenWithHostLog(BaseOptions(), /*snapshot_stride=*/10);
+  WriteKeys(0, 100);
+  ASSERT_OK(Flush());
+  const std::string h = Records("h").back();
+  SCOPED_TRACE(h);
+  EXPECT_EQ(stats_->getTickerCount(NUMBER_KEYS_WRITTEN), Field(h, "kw"));
+  EXPECT_EQ(stats_->getTickerCount(BYTES_WRITTEN), Field(h, "bw"));
+  EXPECT_EQ(0u, Field(h, "ws"));
+  EXPECT_EQ(0u, Field(h, "wd"));
+  EXPECT_EQ(0u, Field(h, "sp"));
+  // No delay yet: the rate state is the cap.
+  EXPECT_EQ(dbfull()->GetDBOptions().delayed_write_rate, Field(h, "dr"));
+  // Wait for a snap that follows the last write.
+  for (int i = 0; i < 2000 && Records("snap").empty(); ++i) {
+    env_->SleepForMicroseconds(1000);
+  }
+  ASSERT_FALSE(Records("snap").empty());
+  uint64_t last_bw = 0;
+  for (const auto& snap : Records("snap")) {
+    EXPECT_LE(last_bw, Field(snap, "bw")) << snap;
+    last_bw = Field(snap, "bw");
+  }
+  EXPECT_LE(last_bw, stats_->getTickerCount(BYTES_WRITTEN));
+  EXPECT_GT(last_bw, 0u);
+}
+
 // The controller host (plan WP2), registered as a listener when the DB
 // opens and attached afterwards, as db_bench does.
 class RLControllerHostImplTest : public RLControllerHostTest {
@@ -527,6 +630,32 @@ class RLControllerHostImplTest : public RLControllerHostTest {
     WriteKeys(200, 260);
     ASSERT_OK(Flush());
     ASSERT_EQ("1,1,1", FilesPerLevel());
+  }
+
+  // The host and the host log on one DB, as db_bench runs a controller arm.
+  void OpenWithHostAndLog(Options options) {
+    stats_ = CreateDBStatistics();
+    options.statistics = stats_;
+    ASSERT_OK(
+        RLHostLog::Open(log_path_, stats_, options.num_levels, &host_log_));
+    host_ = std::make_shared<RLControllerHostImpl>(stats_);
+    options.listeners.push_back(host_log_);
+    options.listeners.push_back(host_);
+    RLReadCounters::Reset();
+    DestroyAndReopen(options);
+    ASSERT_OK(host_->Attach(db_.get()));
+  }
+
+  // The property rocksdb.rl-zero-overlap-bytes, one value per level.
+  std::vector<uint64_t> ZeroOverlapProperty() {
+    std::string text;
+    EXPECT_TRUE(db_->GetProperty(DB::Properties::kRLZeroOverlapBytes, &text));
+    std::vector<uint64_t> values;
+    std::stringstream in(text);
+    for (std::string item; std::getline(in, item, ',');) {
+      values.push_back(std::strtoull(item.c_str(), nullptr, 10));
+    }
+    return values;
   }
 
   std::shared_ptr<RLControllerHostImpl> host_;
@@ -874,6 +1003,307 @@ TEST_F(RLControllerHostImplTest, ANativeDrainMakesNoSetOptionsCall) {
   ASSERT_OK(host_->BeginDrain());
   EXPECT_FALSE(host_->Apply({1.0, 1.5, 1.0, 1.0}, 6, &error));
   EXPECT_EQ(after_apply, dbfull()->GetVersionSet()->options_file_number());
+}
+
+// 2026-11-04: the engine settings the propagation law reads, as the DB
+// sanitized them; the job slots are DBImpl::GetBGJobLimits'.
+TEST_F(RLControllerHostImplTest, OptionsCarryTheLawsEngineSettings) {
+  Options options = BaseOptions();
+  options.soft_pending_compaction_bytes_limit = 64ull << 30;
+  options.hard_pending_compaction_bytes_limit = 128ull << 30;
+  options.delayed_write_rate = 8 << 20;
+  options.max_write_buffer_number = 3;
+  options.min_write_buffer_number_to_merge = 2;
+  options.target_file_size_base = 4 << 20;
+  options.target_file_size_multiplier = 2;
+  options.max_compaction_bytes = 50 << 20;
+  options.compaction_pri = kMinOverlappingRatio;
+  options.max_background_jobs = 2;
+  OpenWithHost(options);
+  const RLHostOptions o = host_->Options();
+  EXPECT_EQ(64ull << 30, o.soft_pending_bytes_limit);
+  EXPECT_EQ(128ull << 30, o.hard_pending_bytes_limit);
+  EXPECT_EQ(8u << 20, o.delayed_write_rate);
+  EXPECT_EQ(3, o.max_write_buffer_number);
+  EXPECT_EQ(2, o.min_write_buffer_number_to_merge);
+  EXPECT_EQ(4u << 20, o.target_file_size_base);
+  EXPECT_EQ(2, o.target_file_size_multiplier);
+  EXPECT_EQ(50u << 20, o.max_compaction_bytes);
+  EXPECT_EQ(static_cast<int>(kMinOverlappingRatio), o.compaction_pri);
+  EXPECT_FALSE(o.dynamic_level_bytes);
+  // Two jobs: one flush and one compaction, sped up or not (the runs').
+  EXPECT_EQ(1, o.max_flushes);
+  EXPECT_EQ(1, o.max_compactions);
+  EXPECT_EQ(1, o.max_compactions_speedup);
+
+  // 0 = unset: the sanitized value, the write controller's cap.
+  Options unset = BaseOptions();
+  unset.delayed_write_rate = 0;
+  unset.max_background_jobs = 8;
+  host_.reset();
+  OpenWithHost(unset);
+  const RLHostOptions u = host_->Options();
+  EXPECT_EQ(dbfull()->GetDBOptions().delayed_write_rate, u.delayed_write_rate);
+  EXPECT_EQ(16u << 20, u.delayed_write_rate);
+  EXPECT_EQ(2, u.max_flushes);
+  EXPECT_EQ(1, u.max_compactions);
+  EXPECT_EQ(6, u.max_compactions_speedup);
+}
+
+// 2026-11-04: each level's zero-overlap bytes in the snapshot are the
+// property's and the h records' "zo".
+TEST_F(RLControllerHostImplTest, SnapshotCarriesZeroOverlapBytes) {
+  OpenWithHostAndLog(BaseOptions());
+  WriteKeys(0, 100);
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(2);
+  WriteKeys(300, 400);  // meets nothing in L2
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+  WriteKeys(50, 80);
+  ASSERT_OK(Flush());
+  ASSERT_EQ("1,1,1", FilesPerLevel());
+  const auto snapshot = host_->Snapshot();
+  const auto property = ZeroOverlapProperty();
+  ASSERT_EQ(4u, property.size());
+  for (int level = 0; level < 4; ++level) {
+    SCOPED_TRACE(level);
+    EXPECT_EQ(property[level], snapshot->levels[level].zero_overlap_bytes);
+  }
+  EXPECT_EQ(LevelBytes()[1], snapshot->levels[1].zero_overlap_bytes);
+  EXPECT_EQ(0u, snapshot->levels[0].zero_overlap_bytes);
+  EXPECT_EQ(0u, snapshot->levels[3].zero_overlap_bytes);
+  std::string zo;
+  for (size_t i = 0; i < property.size(); ++i) {
+    zo += (i == 0 ? "" : ",") + std::to_string(property[i]);
+  }
+  EXPECT_NE(std::string::npos, Records("h").back().find("\"zo\":[" + zo + "]"));
+}
+
+// 2026-11-04: while L0 holds the slowdown trigger's files and no compaction
+// can run, the snapshot, the h record and the property agree: writes are
+// delayed, at a rate no higher than the cap, and compaction is sped up.
+TEST_F(RLControllerHostImplTest, SnapshotShowsTheWriteDelay) {
+  Options options = BaseOptions();
+  options.disable_auto_compactions = false;
+  options.level0_file_num_compaction_trigger = 2;
+  options.level0_slowdown_writes_trigger = 2;
+  options.level0_stop_writes_trigger = 20;
+  options.delayed_write_rate = 4 << 20;
+  env_->SetBackgroundThreads(1, Env::LOW);
+  OpenWithHostAndLog(options);
+  const auto before = host_->Snapshot();
+  EXPECT_FALSE(before->write_delayed);
+  EXPECT_FALSE(before->compaction_speedup);
+  EXPECT_EQ(4u << 20, before->delayed_write_rate);  // the cap, no delay yet
+
+  test::SleepingBackgroundTask blocker;
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &blocker,
+                 Env::Priority::LOW);
+  blocker.WaitUntilSleeping();
+  for (int round = 0; round < 2; ++round) {
+    WriteKeys(round * 50, round * 50 + 60);
+    ASSERT_OK(Flush());
+  }
+  const auto during = host_->Snapshot();
+  uint64_t actual = 0;
+  ASSERT_TRUE(
+      db_->GetIntProperty(DB::Properties::kActualDelayedWriteRate, &actual));
+  EXPECT_TRUE(during->write_delayed);
+  EXPECT_FALSE(during->write_stopped);
+  EXPECT_TRUE(during->compaction_speedup);
+  EXPECT_GT(actual, 0u);
+  EXPECT_EQ(actual, during->delayed_write_rate);
+  EXPECT_LE(during->delayed_write_rate, host_->Options().delayed_write_rate);
+  const std::string h = Records("h").back();
+  SCOPED_TRACE(h);
+  EXPECT_EQ(1u, Field(h, "wd"));
+  EXPECT_EQ(0u, Field(h, "ws"));
+  EXPECT_EQ(1u, Field(h, "sp"));
+  EXPECT_EQ(actual, Field(h, "dr"));
+
+  blocker.WakeUp();
+  blocker.WaitUntilDone();
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  const auto after = host_->Snapshot();
+  EXPECT_FALSE(after->write_delayed);
+  ASSERT_TRUE(
+      db_->GetIntProperty(DB::Properties::kActualDelayedWriteRate, &actual));
+  EXPECT_EQ(0u, actual);
+  // The state carried past the delay: RocksDB raises it by 1.4 on recovery,
+  // never above the cap.
+  EXPECT_GE(after->delayed_write_rate, during->delayed_write_rate);
+  EXPECT_LE(after->delayed_write_rate, host_->Options().delayed_write_rate);
+  EXPECT_EQ(0u, Field(Records("h").back(), "wd"));
+}
+
+// 2026-11-04: job records count files; the host log's records agree.
+TEST_F(RLControllerHostImplTest, JobRecordsCountFilesAsTheHostLog) {
+  OpenWithHostAndLog(BaseOptions());
+  std::vector<RLJobRecord> records;
+  std::mutex mu;
+  host_->SetJobCallback([&](const RLJobRecord& record) {
+    std::lock_guard<std::mutex> lock(mu);
+    records.push_back(record);
+  });
+  WriteKeys(0, 200);
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+  for (int round = 0; round < 3; ++round) {
+    WriteKeys(round * 50, round * 50 + 80);
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr, nullptr,
+                                        /*disallow_trivial_move=*/true));
+  host_->SetJobCallback(nullptr);
+  std::lock_guard<std::mutex> lock(mu);
+  int flushes = 0;
+  for (const auto& r : records) {
+    if (r.kind == RLJobRecord::Kind::kFlushEnd) {
+      EXPECT_EQ(1, r.x_files);
+      ++flushes;
+    } else if (r.kind == RLJobRecord::Kind::kFlushBegin) {
+      EXPECT_EQ(0, r.x_files);
+    }
+  }
+  EXPECT_EQ(4, flushes);
+  const RLJobRecord& end = records.back();
+  ASSERT_EQ(RLJobRecord::Kind::kCompactionEnd, end.kind);
+  EXPECT_EQ(0, end.start_level);
+  EXPECT_EQ(3, end.s_files);
+  EXPECT_EQ(1, end.o_files);
+  EXPECT_EQ(NumTableFilesAtLevel(1), end.x_files);
+  const std::string line = JobRecord("job_end", end.job_id);
+  EXPECT_EQ(static_cast<uint64_t>(end.s_files), Field(line, "sn"));
+  EXPECT_EQ(static_cast<uint64_t>(end.o_files), Field(line, "on"));
+  EXPECT_EQ(static_cast<uint64_t>(end.x_files), Field(line, "xn"));
+  for (const auto& r : records) {
+    if (r.kind == RLJobRecord::Kind::kCompactionBegin &&
+        r.job_id == end.job_id) {
+      EXPECT_EQ(3, r.s_files);
+      EXPECT_EQ(1, r.o_files);
+      EXPECT_EQ(0, r.x_files);
+    }
+  }
+}
+
+// 2026-11-04: Files() is the current version (GetLiveFilesMetaData's files),
+// with each file's next-level run equal to a brute-force scan, and the files
+// with an empty run summing to the zero-overlap bytes.
+TEST_F(RLControllerHostImplTest, FilesListTheVersionWithNextLevelRuns) {
+  Options options = BaseOptions();
+  options.target_file_size_base = 16 << 10;  // several files per level
+  OpenWithHost(options);
+  WriteKeys(0, 2000);
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr, nullptr,
+                                        /*disallow_trivial_move=*/true));
+  MoveFilesToLevel(2);
+  WriteKeys(500, 800);
+  WriteKeys(1500, 1560);
+  WriteKeys(3000, 3100);  // past every L2 key
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr, nullptr,
+                                        /*disallow_trivial_move=*/true));
+  WriteKeys(100, 140);
+  ASSERT_OK(Flush());
+  ASSERT_GT(NumTableFilesAtLevel(2), 3);
+  ASSERT_GT(NumTableFilesAtLevel(1), 1);
+  ASSERT_EQ(1, NumTableFilesAtLevel(0));
+
+  std::vector<std::vector<RLFileMeta>> files;
+  host_->Files(&files);
+  ASSERT_EQ(4u, files.size());
+  std::vector<LiveFileMetaData> live;
+  db_->GetLiveFilesMetaData(&live);
+  std::map<uint64_t, LiveFileMetaData> by_number;
+  for (const auto& f : live) {
+    by_number[f.file_number] = f;
+  }
+  size_t listed = 0;
+  for (int level = 0; level < 4; ++level) {
+    SCOPED_TRACE(level);
+    ASSERT_EQ(static_cast<size_t>(NumTableFilesAtLevel(level)),
+              files[level].size());
+    for (const RLFileMeta& f : files[level]) {
+      ASSERT_EQ(1u, by_number.count(f.number));
+      const LiveFileMetaData& m = by_number[f.number];
+      EXPECT_EQ(level, m.level);
+      EXPECT_EQ(m.size, f.bytes);
+      EXPECT_EQ(m.smallestkey, f.smallest);
+      EXPECT_EQ(m.largestkey, f.largest);
+      EXPECT_FALSE(f.being_compacted);
+      ++listed;
+    }
+  }
+  EXPECT_EQ(live.size(), listed);
+
+  const auto zero = ZeroOverlapProperty();
+  int empty_runs = 0;
+  int long_runs = 0;
+  for (int level = 0; level < 4; ++level) {
+    SCOPED_TRACE(level);
+    uint64_t no_overlap = 0;
+    for (const RLFileMeta& f : files[level]) {
+      int begin = -1;
+      int end = -1;
+      uint64_t bytes = 0;
+      if (level + 1 < 4) {
+        const auto& next = files[level + 1];
+        for (int k = 0; k < static_cast<int>(next.size()); ++k) {
+          const bool meets =
+              !(next[k].largest < f.smallest || next[k].smallest > f.largest);
+          if (meets) {
+            EXPECT_TRUE(end == -1 || end == k) << "not one run";
+            begin = begin == -1 ? k : begin;
+            end = k + 1;
+            bytes += next[k].bytes;
+          }
+        }
+      }
+      if (begin == -1) {
+        EXPECT_EQ(f.next_begin, f.next_end);
+        EXPECT_EQ(0u, f.next_overlap_bytes);
+        no_overlap += f.bytes;
+        ++empty_runs;
+      } else {
+        EXPECT_EQ(begin, f.next_begin);
+        EXPECT_EQ(end, f.next_end);
+        EXPECT_EQ(bytes, f.next_overlap_bytes);
+        long_runs += end - begin > 1 ? 1 : 0;
+      }
+    }
+    if (level >= 1 && level + 1 < 4) {
+      EXPECT_EQ(zero[level], no_overlap);
+    }
+  }
+  EXPECT_GT(empty_runs, 0);
+  EXPECT_GT(long_runs, 0);
+}
+
+// 2026-11-04: inside a merge, Files() marks its inputs as being compacted.
+TEST_F(RLControllerHostImplTest, FilesMarkAMergesInputs) {
+  OpenWithHost(BaseOptions());
+  BuildTree();
+  std::vector<std::vector<RLFileMeta>> inside;
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::Run():Start",
+      [&](void* /*arg*/) { host_->Files(&inside); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(dbfull()->TEST_CompactRange(1, nullptr, nullptr, nullptr,
+                                        /*disallow_trivial_move=*/true));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(4u, inside.size());
+  ASSERT_EQ(1u, inside[1].size());
+  ASSERT_EQ(1u, inside[2].size());
+  EXPECT_TRUE(inside[1][0].being_compacted);
+  EXPECT_TRUE(inside[2][0].being_compacted);
+  ASSERT_EQ(1u, inside[0].size());
+  EXPECT_FALSE(inside[0][0].being_compacted);
+  std::vector<std::vector<RLFileMeta>> after;
+  host_->Files(&after);
+  EXPECT_TRUE(after[1].empty());
 }
 
 TEST_F(RLControllerHostImplTest, APluginLoadsRunsHoldOnlyAndUnloads) {

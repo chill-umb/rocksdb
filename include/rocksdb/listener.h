@@ -498,6 +498,9 @@ struct CompactionJobInfo {
   // moves exactly S.
   uint64_t rl_start_level_input_bytes = 0;
   uint64_t rl_output_level_input_bytes = 0;
+  // The input files behind those bytes, counted the same way (2026-11-04).
+  int rl_start_level_input_files = 0;
+  int rl_output_level_input_files = 0;
   // When the start level's compaction score last reached 1 before this job
   // was picked, in steady_clock microseconds. 0 if the level was not due or
   // the compaction was not picked automatically.

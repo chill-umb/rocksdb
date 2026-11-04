@@ -66,7 +66,7 @@ class WriteController {
     } else if (write_rate > max_delayed_write_rate()) {
       write_rate = max_delayed_write_rate();
     }
-    delayed_write_rate_ = write_rate;
+    delayed_write_rate_.store(write_rate, std::memory_order_relaxed);
   }
 
   void set_max_delayed_write_rate(uint64_t write_rate) {
@@ -76,10 +76,14 @@ class WriteController {
     }
     max_delayed_write_rate_ = write_rate;
     // update delayed_write_rate_ as well
-    delayed_write_rate_ = write_rate;
+    delayed_write_rate_.store(write_rate, std::memory_order_relaxed);
   }
 
-  uint64_t delayed_write_rate() const { return delayed_write_rate_; }
+  // Safe to call without the DB mutex (the RL fork's controller host reads it
+  // live); it is written only under the mutex.
+  uint64_t delayed_write_rate() const {
+    return delayed_write_rate_.load(std::memory_order_relaxed);
+  }
 
   uint64_t max_delayed_write_rate() const { return max_delayed_write_rate_; }
 
@@ -103,8 +107,10 @@ class WriteController {
   uint64_t next_refill_time_;
   // Write rate set when initialization or by `DBImpl::SetDBOptions`
   uint64_t max_delayed_write_rate_;
-  // Current write rate (bytes / second)
-  uint64_t delayed_write_rate_;
+  // Current write rate (bytes / second). Atomic (RL fork, 2026-11-04) only so
+  // that delayed_write_rate() can be read without the DB mutex; every write
+  // still holds it, so relaxed ordering suffices.
+  std::atomic<uint64_t> delayed_write_rate_;
 
   std::unique_ptr<RateLimiter> low_pri_rate_limiter_;
 };

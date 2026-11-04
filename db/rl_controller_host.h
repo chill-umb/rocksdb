@@ -40,6 +40,12 @@ uint64_t RLOperationCount(const Statistics& stats);
 // §2), read now.
 RLStepCounts RLReadStepCounts(const Statistics& stats);
 
+// The run's fixed options (RLHostOptions) of `db`'s default column family,
+// as the DB sanitized them at open. The one reader behind both
+// RLControllerHost::Options() and the host log stamps' "options", so the
+// plugin and the log see the same values. Takes the DB mutex briefly.
+Status RLReadHostOptions(DB* db, RLHostOptions* out);
+
 // The host log: one JSON object per line, flushed as written. Records
 // (plan WP4; PATHWAYS Gate N0 items 3-5, D §4, G.4, H §5):
 //
@@ -53,7 +59,8 @@ RLStepCounts RLReadStepCounts(const Statistics& stats);
 //   job_end    the same, plus X (output bytes) and ok
 //   stamp      a named phase point: operation count, H, cumulative stall
 //              micros (the counter behind the internal-stats "Cumulative
-//              stall" line), the per-level read counters and every ticker
+//              stall" line), the per-level read counters, every ticker and
+//              the run's options (RLReadHostOptions)
 //
 // Schema 3 (PREREGISTRATION D-23 §3(a), D-24 §2; the interim binary) adds
 // the cumulative foreground-step counters "fg" (the tickers the header
@@ -65,6 +72,17 @@ RLStepCounts RLReadStepCounts(const Statistics& stats);
 //                advanced by at least the stride since the last snap (a
 //                poller thread, every millisecond; stride 0: none)
 // and a kHiddenStep entry at the end of each stamp's levels rows.
+//
+// Fields added under schema 3 (2026-11-04; readers that do not know them
+// ignore them), each the value the controller host gives the plugin:
+//   h          "zo" (RLLevelSnapshot::zero_overlap_bytes per level), "kw" and
+//              "bw" (keys and user bytes written), "ws" and "wd" (writes
+//              stopped, delayed), "dr" (the delayed write rate state) and
+//              "sp" (compaction speed-up), read after the install
+//   job_begin, job_end  "sn" and "on" (input files at the start and output
+//              level); job_end "xn" (files written)
+//   snap       "bw"
+//   stamp      "options"
 //
 // Times are steady_clock microseconds (`t_us`), the clock of the due-since
 // values; the header and stamps also carry wall-clock micros (`wall_us`),
@@ -168,6 +186,7 @@ class RLControllerHostImpl : public RLControllerHost, public EventListener {
   RLOpCounts OpCounts() const override;
   void ReadCounters(std::vector<RLLevelReadCounts>* out) const override;
   RLStepCounts StepCounts() const override;
+  void Files(std::vector<std::vector<RLFileMeta>>* out) const override;
   void SetJobCallback(
       std::function<void(const RLJobRecord&)> callback) override;
   bool Apply(const std::vector<double>& m, int k0, std::string* error) override;
@@ -203,11 +222,12 @@ class RLControllerHostImpl : public RLControllerHost, public EventListener {
   std::mutex callback_mu_;
   std::function<void(const RLJobRecord&)> callback_;
 
-  // Running compactions (job id -> start level), and the bytes of the files
-  // each running flush has created (job id -> bytes).
+  // Running compactions (job id -> start level), and the bytes and files
+  // each running flush has created (job id -> value).
   mutable std::mutex jobs_mu_;
   std::map<int, int> running_;
   std::map<int, uint64_t> flush_bytes_;
+  std::map<int, int> flush_files_;
 };
 
 // A loaded controller plugin (plan WP2): dlopens the library, looks up

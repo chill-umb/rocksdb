@@ -256,6 +256,8 @@ void CompactionPressureObserver::Observe(const VersionStorageInfo* vstorage,
         }
       }
       out.target_bytes = vstorage->MaxBytesForLevel(i);
+      // Computed when the version was prepared, before its scores.
+      out.zero_overlap_bytes = vstorage->RLZeroOverlapBytes(i);
       out.score = new_scores[level];
       out.due_since_micros = levels_[level].due_since_micros;
       tree->live_sst_bytes += out.bytes;
