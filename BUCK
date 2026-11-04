@@ -5533,6 +5533,12 @@ cpp_unittest_wrapper(name="rl_controller_host_test",
             extra_compiler_flags=[])
 
 
+cpp_unittest_wrapper(name="rl_zero_overlap_test",
+            srcs=["db/rl_zero_overlap_test.cc"],
+            deps=[":rocksdb_test_lib"],
+            extra_compiler_flags=[])
+
+
 cpp_unittest_wrapper(name="seqno_time_test",
             srcs=["db/seqno_time_test.cc"],
             deps=[":rocksdb_test_lib"],

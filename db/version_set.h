@@ -623,6 +623,13 @@ class VersionStorageInfo {
   // The level_target_multipliers entry this version was built with (1 for
   // L0 and when the option is empty). MaxBytesForLevel multiplies it in.
   double CapacityScale(int level) const { return capacity_scales_.at(level); }
+  // RL fork (2026-11-04): bytes of the level's files whose user-key range
+  // overlaps no file of the next level. Those files head kMinOverlappingRatio's
+  // pick order (overlapping bytes 0), and picking one is a trivial move. 0 for
+  // L0 and the last level. Set in PrepareForVersionAppend.
+  uint64_t RLZeroOverlapBytes(int level) const {
+    return rl_zero_overlap_bytes_.at(level);
+  }
 
   // Returns an estimate of the amount of live data in bytes.
   uint64_t EstimateLiveDataSize() const;
@@ -687,6 +694,9 @@ class VersionStorageInfo {
   // Per-level max bytes
   std::vector<uint64_t> level_max_bytes_;
   std::vector<double> capacity_scales_;
+  // See RLZeroOverlapBytes(). One entry per level.
+  std::vector<uint64_t> rl_zero_overlap_bytes_;
+  void ComputeRLZeroOverlapBytes();
 
   // A short brief metadata of files per level
   autovector<ROCKSDB_NAMESPACE::LevelFilesBrief> level_files_brief_;

@@ -1138,6 +1138,13 @@ class DB {
     //      of files per level and total size of each level (MB).
     static const std::string kLevelStats;
 
+    //  "rocksdb.rl-zero-overlap-bytes" - (RL fork) returns a comma-separated
+    //      list, one entry per level, of the bytes in the level's files whose
+    //      user-key range overlaps no file of the next level, in the current
+    //      version. Such files come first in kMinOverlappingRatio's pick order,
+    //      and picking one is a trivial move. L0 and the last level are 0.
+    static const std::string kRLZeroOverlapBytes;
+
     //  "rocksdb.block-cache-entry-stats" - returns a multi-line string or
     //      map with statistics on block cache usage. See
     //      `BlockCacheEntryStatsMapKeys` for structured representation of keys

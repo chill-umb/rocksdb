@@ -194,12 +194,19 @@ void RLHostLog::HSample(DB* db, const char* cause, int job_id) {
   if (!db->GetAggregatedIntProperty(DB::Properties::kLiveSstFilesSize, &h)) {
     write_failed_ = true;
   }
+  // Per level, the bytes in files with no overlap in the next level (the head
+  // of kMinOverlappingRatio's order; such a pick is a trivial move).
+  std::string zo;
+  if (!db->GetProperty(DB::Properties::kRLZeroOverlapBytes, &zo)) {
+    write_failed_ = true;
+  }
   std::string line = Begin("h");
   line.append(",\"cause\":\"").append(cause).append("\"");
   AppendField(&line, "job", static_cast<uint64_t>(job_id));
   AppendField(&line, "t_us", CompactionPressureObserver::NowMicros());
   AppendField(&line, "op", RLOperationCount(*statistics_));
   AppendField(&line, "h", h);
+  line.append(",\"zo\":[").append(zo).append("]");
   WriteLine(line);
 }
 

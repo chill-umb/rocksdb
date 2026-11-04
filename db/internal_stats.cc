@@ -259,6 +259,7 @@ static const std::string cf_write_stall_stats = "cf-write-stall-stats";
 static const std::string dbstats = "dbstats";
 static const std::string db_write_stall_stats = "db-write-stall-stats";
 static const std::string levelstats = "levelstats";
+static const std::string rl_zero_overlap_bytes = "rl-zero-overlap-bytes";
 static const std::string block_cache_entry_stats = "block-cache-entry-stats";
 static const std::string fast_block_cache_entry_stats =
     "fast-block-cache-entry-stats";
@@ -347,6 +348,8 @@ const std::string DB::Properties::kDBWriteStallStats =
     rocksdb_prefix + db_write_stall_stats;
 const std::string DB::Properties::kDBStats = rocksdb_prefix + dbstats;
 const std::string DB::Properties::kLevelStats = rocksdb_prefix + levelstats;
+const std::string DB::Properties::kRLZeroOverlapBytes =
+    rocksdb_prefix + rl_zero_overlap_bytes;
 const std::string DB::Properties::kBlockCacheEntryStats =
     rocksdb_prefix + block_cache_entry_stats;
 const std::string DB::Properties::kFastBlockCacheEntryStats =
@@ -464,6 +467,9 @@ const UnorderedMap<std::string, DBPropertyInfo>
           nullptr, nullptr}},
         {DB::Properties::kLevelStats,
          {false, &InternalStats::HandleLevelStats, nullptr, nullptr, nullptr}},
+        {DB::Properties::kRLZeroOverlapBytes,
+         {false, &InternalStats::HandleRLZeroOverlapBytes, nullptr, nullptr,
+          nullptr}},
         {DB::Properties::kStats,
          {false, &InternalStats::HandleStats, nullptr, nullptr, nullptr}},
         {DB::Properties::kCFStats,
@@ -1063,6 +1069,18 @@ bool InternalStats::HandleLevelStats(std::string* value, Slice /*suffix*/) {
              vstorage->NumLevelFiles(level),
              vstorage->NumLevelBytes(level) / kMB);
     value->append(buf);
+  }
+  return true;
+}
+
+bool InternalStats::HandleRLZeroOverlapBytes(std::string* value,
+                                             Slice /*suffix*/) {
+  const auto* vstorage = cfd_->current()->storage_info();
+  for (int level = 0; level < number_levels_; level++) {
+    if (level > 0) {
+      value->append(",");
+    }
+    value->append(std::to_string(vstorage->RLZeroOverlapBytes(level)));
   }
   return true;
 }

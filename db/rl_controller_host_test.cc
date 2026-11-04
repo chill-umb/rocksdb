@@ -405,6 +405,18 @@ TEST_F(RLControllerHostTest, HSamplesFollowInstallsAndEndAtLiveSstBytes) {
   EXPECT_EQ(completed, compactions);
   EXPECT_EQ(Records("job_begin").size(), Records("job_end").size());
   EXPECT_EQ(LiveSstBytes(), Field(Records("h").back(), "h"));
+  // Every h record carries "zo", one entry per level; the last one is the
+  // current version's rocksdb.rl-zero-overlap-bytes (2026-11-04).
+  for (const auto& line : Records("h")) {
+    EXPECT_NE(std::string::npos, line.find("\"zo\":[")) << line;
+  }
+  {
+    std::string zo;
+    ASSERT_TRUE(db_->GetProperty(DB::Properties::kRLZeroOverlapBytes, &zo));
+    EXPECT_NE(std::string::npos,
+              Records("h").back().find("\"zo\":[" + zo + "]"))
+        << Records("h").back();
+  }
 
   uint64_t last_op = 0;
   for (const auto& line : Records()) {

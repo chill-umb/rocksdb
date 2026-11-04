@@ -2505,6 +2505,7 @@ VersionStorageInfo::VersionStorageInfo(
       num_levels_(levels),
       num_non_empty_levels_(0),
       capacity_scales_(levels, 1.0),
+      rl_zero_overlap_bytes_(levels, 0),
       file_indexer_(user_comparator),
       compaction_style_(compaction_style),
       files_(new std::vector<FileMetaData*>[num_levels_]),
@@ -3473,11 +3474,44 @@ void VersionStorageInfo::PrepareForVersionAppend(
     capacity_scales_.assign(num_levels_, 1.0);
   }
   UpdateFilesByCompactionPri(immutable_options, mutable_cf_options);
+  ComputeRLZeroOverlapBytes();
   GenerateFileIndexer();
   GenerateLevelFilesBrief();
   GenerateLevel0NonOverlapping();
   GenerateBottommostFiles();
   GenerateFileLocationIndex();
+}
+
+// RL fork (2026-11-04): for each level 1..num_levels_-2, the bytes of its files
+// whose user-key range overlaps no file of the next level. Both levels are
+// sorted by smallest key and their files do not overlap each other, so one
+// forward sweep over the two levels suffices: O(files), no allocation beyond
+// the per-level vector.
+void VersionStorageInfo::ComputeRLZeroOverlapBytes() {
+  rl_zero_overlap_bytes_.assign(num_levels_, 0);
+  for (int level = 1; level + 1 < num_levels_; ++level) {
+    const std::vector<FileMetaData*>& upper = files_[level];
+    const std::vector<FileMetaData*>& lower = files_[level + 1];
+    size_t j = 0;
+    uint64_t bytes = 0;
+    for (const FileMetaData* f : upper) {
+      const Slice smallest = f->smallest.user_key();
+      // Skip the lower files that end before f starts.
+      while (j < lower.size() &&
+             user_comparator_->CompareWithoutTimestamp(
+                 lower[j]->largest.user_key(), smallest) < 0) {
+        ++j;
+      }
+      const bool overlaps =
+          j < lower.size() &&
+          user_comparator_->CompareWithoutTimestamp(
+              lower[j]->smallest.user_key(), f->largest.user_key()) <= 0;
+      if (!overlaps) {
+        bytes += f->fd.GetFileSize();
+      }
+    }
+    rl_zero_overlap_bytes_[level] = bytes;
+  }
 }
 
 void Version::PrepareAppend(const ReadOptions& read_options,
