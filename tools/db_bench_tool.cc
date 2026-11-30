@@ -955,6 +955,12 @@ DEFINE_uint64(rl_host_log_stride, 0,
               "counter snapshot (snap) to the --rl_host_log every this many "
               "operations; 0 writes none.");
 
+DEFINE_uint64(rl_scan_sample_stride, 0,
+              "Research fork (host log schema 4, 2026-11-29): follow one in "
+              "this many forward user seeks and write each one's start and end "
+              "key, entries returned and hidden steps to the --rl_host_log's "
+              "\"scans\" lines (db/rl_scan_sampler.h); 0 samples none.");
+
 DEFINE_string(rl_plugin, "",
               "Research fork (plan WP2): the controller plugin to load, e.g. "
               "build-controller/librl_controller.so. Created at the first "
@@ -3507,6 +3513,8 @@ class Benchmark {
 
     listener_.reset(new ErrorHandlerListener());
     if (!FLAGS_rl_host_log.empty()) {
+      // Before the log's header, which records the stride.
+      RLScanSampler::SetStride(FLAGS_rl_scan_sample_stride);
       // Operation counts come from dbstats, and stamps read one DB.
       Status s = FLAGS_num_multi_db > 1
                      ? Status::NotSupported("--rl_host_log with --num_multi_db")

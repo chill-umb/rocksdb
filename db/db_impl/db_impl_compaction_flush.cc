@@ -4971,6 +4971,15 @@ void DBImpl::BuildCompactionJobInfo(
         c->immutable_options().cf_paths, file_number, desc.GetPathId()));
     compaction_job_info->output_file_infos.push_back(CompactionFileInfo{
         newf.first, file_number, meta.oldest_blob_file_number});
+    RLCompactionOutputFile out;
+    out.level = newf.first;
+    out.file_number = file_number;
+    out.file_size = desc.GetFileSize();
+    out.smallest_seqno = desc.smallest_seqno;
+    out.largest_seqno = desc.largest_seqno;
+    out.smallest_user_key = meta.smallest.user_key().ToString();
+    out.largest_user_key = meta.largest.user_key().ToString();
+    compaction_job_info->rl_outputs.push_back(std::move(out));
   }
   compaction_job_info->blob_compression_type =
       c->mutable_cf_options().blob_compression_type;

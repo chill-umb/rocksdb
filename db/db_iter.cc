@@ -176,6 +176,9 @@ void DBIter::Next() {
   ReleaseTempPinnedData();
   ResetBlobData();
   ResetValueAndColumns();
+  if (rl_sampling_) {
+    RLScanCount();  // forward only: every reverse step ends the sample
+  }
   local_stats_.skip_count_ += num_internal_keys_skipped_;
   local_stats_.skip_count_--;
   RLReturned();
@@ -746,6 +749,7 @@ bool DBIter::MergeValuesNewToOld() {
 }
 
 void DBIter::Prev() {
+  RLScanEnd();  // research fork: a reverse step ends a sampled scan
   assert(valid_);
   assert(status_.ok());
 
@@ -1640,6 +1644,7 @@ void DBIter::Prepare(const MultiScanArgs& scan_opts) {
 }
 
 void DBIter::Seek(const Slice& target) {
+  RLScanBegin(RLScanSampler::KeyPosition(target));
   PERF_COUNTER_ADD(iter_seek_count, 1);
   PERF_CPU_TIMER_GUARD(iter_seek_cpu_nanos, clock_);
   StopWatch sw(clock_, statistics_, DB_SEEK);
@@ -1758,6 +1763,7 @@ void DBIter::Seek(const Slice& target) {
 }
 
 void DBIter::SeekForPrev(const Slice& target) {
+  RLScanEnd();  // research fork: a reverse step ends a sampled scan
   PERF_COUNTER_ADD(iter_seek_count, 1);
   PERF_CPU_TIMER_GUARD(iter_seek_cpu_nanos, clock_);
   StopWatch sw(clock_, statistics_, DB_SEEK);
@@ -1833,6 +1839,7 @@ void DBIter::SeekToFirst() {
     Seek(*iterate_lower_bound_);
     return;
   }
+  RLScanBegin(0);
   PERF_COUNTER_ADD(iter_seek_count, 1);
   PERF_CPU_TIMER_GUARD(iter_seek_cpu_nanos, clock_);
   // Don't use iter_::Seek() if we set a prefix extractor
@@ -1882,6 +1889,7 @@ void DBIter::SeekToFirst() {
 }
 
 void DBIter::SeekToLast() {
+  RLScanEnd();  // research fork: a reverse step ends a sampled scan
   if (iterate_upper_bound_ != nullptr) {
     // Seek to last key strictly less than ReadOptions.iterate_upper_bound.
     SeekForPrev(*iterate_upper_bound_);

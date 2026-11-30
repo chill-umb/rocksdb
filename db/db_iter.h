@@ -14,6 +14,7 @@
 
 #include "db/db_impl/db_impl.h"
 #include "db/rl_read_counters.h"
+#include "db/rl_scan_sampler.h"
 #include "db/rl_scan_timer.h"
 #include "memory/arena.h"
 #include "options/cf_options.h"
@@ -160,6 +161,7 @@ class DBIter final : public Iterator {
       pinned_iters_mgr_.ReleasePinnedData();
     }
     RecordTick(statistics_, NO_ITERATOR_DELETED);
+    RLScanEnd();  // before the reset takes the last position's "less one"
     ResetInternalKeysSkippedCounter();
     local_stats_.BumpGlobalStatistics(statistics_);
     RLFlushHiddenSteps();
@@ -503,6 +505,52 @@ class DBIter final : public Iterator {
     if (count > 0) {
       --count;
     }
+  }
+  // Research fork (host log schema 4, 2026-11-29): the sampled scan this
+  // iterator is following (RLScanSampler). Each valid position is counted
+  // once, when a Next leaves it or when the scan ends on it.
+  bool rl_sampling_ = false;
+  RLScanSample rl_sample_;
+  uint64_t rl_sample_hidden0_ = 0;
+  // Hidden entries counted so far at the LSM levels (as RLFlushHiddenSteps
+  // adds them; memtable entries excluded), less the "less one" still owed for
+  // the position the iterator is on (taken by its next Next or reset).
+  uint64_t RLLevelHidden() const {
+    uint64_t total = 0;
+    for (size_t i = 1; i < rl_hidden_.size(); ++i) {
+      total += rl_hidden_[i];
+    }
+    if (valid_ && rl_last_level_ >= 0 && rl_hidden_[rl_last_level_ + 1] > 0) {
+      --total;
+    }
+    return total;
+  }
+  // At the start of a forward seek: ends the scan in progress and decides
+  // whether this one is sampled.
+  void RLScanBegin(uint64_t start) {
+    RLScanEnd();
+    if (RLScanSampler::ShouldSample()) {
+      rl_sampling_ = true;
+      rl_sample_ = RLScanSample{start, start, 0, 0};
+      rl_sample_hidden0_ = RLLevelHidden();
+    }
+  }
+  void RLScanCount() {
+    ++rl_sample_.returned;
+    rl_sample_.end = RLScanSampler::KeyPosition(saved_key_.GetUserKey());
+  }
+  void RLScanEnd() {
+    if (!rl_sampling_) {
+      return;
+    }
+    rl_sampling_ = false;
+    if (valid_ && direction_ == kForward) {
+      RLScanCount();
+    }
+    const uint64_t total = RLLevelHidden();
+    rl_sample_.hidden =
+        total > rl_sample_hidden0_ ? total - rl_sample_hidden0_ : 0;
+    RLScanSampler::Push(rl_sample_);
   }
   void RLFlushHiddenSteps() {
     for (int level = 0; level < RLReadCounters::kMaxLevels; ++level) {

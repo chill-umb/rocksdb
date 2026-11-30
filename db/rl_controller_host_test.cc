@@ -28,6 +28,7 @@
 #include "db/compaction/compaction_pressure_observer.h"
 #include "db/db_test_util.h"
 #include "db/rl_read_counters.h"
+#include "db/rl_scan_sampler.h"
 #include "port/stack_trace.h"
 #include "rocksdb/statistics.h"
 #include "test_util/sync_point.h"
@@ -77,6 +78,46 @@ std::vector<std::array<uint64_t, RLReadCounters::kKinds>> Levels(
   return rows;
 }
 
+// Schema 4: the rows of an array of integer arrays, `"key":[[a,b,...],...]`.
+std::vector<std::vector<int64_t>> Rows(const std::string& line,
+                                       const std::string& key) {
+  std::vector<std::vector<int64_t>> rows;
+  const std::string needle = "\"" + key + "\":[";
+  size_t pos = line.find(needle);
+  EXPECT_NE(std::string::npos, pos) << key << " missing from " << line;
+  if (pos == std::string::npos) {
+    return rows;
+  }
+  pos += needle.size();
+  while (pos < line.size() && line[pos] == '[') {
+    std::vector<int64_t> row;
+    const char* p = line.c_str() + pos + 1;
+    while (*p != ']') {
+      char* end = nullptr;
+      row.push_back(std::strtoll(p, &end, 10));
+      p = *end == ',' ? end + 1 : end;
+    }
+    rows.push_back(row);
+    pos = static_cast<size_t>(p + 1 - line.c_str());
+    if (pos < line.size() && line[pos] == ',') {
+      ++pos;
+    }
+  }
+  return rows;
+}
+
+// A live file as a schema-4 fact row.
+std::vector<int64_t> Facts(const LiveFileMetaData& f) {
+  return {f.level,
+          static_cast<int64_t>(f.file_number),
+          static_cast<int64_t>(f.size),
+          static_cast<int64_t>(f.num_entries),
+          static_cast<int64_t>(f.smallest_seqno),
+          static_cast<int64_t>(f.largest_seqno),
+          static_cast<int64_t>(RLScanSampler::KeyPosition(f.smallestkey)),
+          static_cast<int64_t>(RLScanSampler::KeyPosition(f.largestkey))};
+}
+
 }  // namespace
 
 class RLControllerHostTest : public DBTestBase {
@@ -85,7 +126,10 @@ class RLControllerHostTest : public DBTestBase {
       : DBTestBase("rl_controller_host_test", /*env_do_fsync=*/false),
         log_path_(dbname_ + ".host_log.jsonl") {}
 
-  ~RLControllerHostTest() override { std::remove(log_path_.c_str()); }
+  ~RLControllerHostTest() override {
+    RLScanSampler::Reset();  // process-wide: no stride leaks into other tests
+    std::remove(log_path_.c_str());
+  }
 
   Options BaseOptions() {
     Options options;
@@ -107,7 +151,18 @@ class RLControllerHostTest : public DBTestBase {
                               &host_log_, snapshot_stride));
     options.listeners.push_back(host_log_);
     RLReadCounters::Reset();
+    RLScanSampler::Reset();
     DestroyAndReopen(options);
+  }
+
+  std::vector<LiveFileMetaData> LiveFiles() {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    std::sort(files.begin(), files.end(),
+              [](const LiveFileMetaData& a, const LiveFileMetaData& b) {
+                return a.file_number < b.file_number;
+              });
+    return files;
   }
 
   void WriteKeys(int first, int last) {
@@ -177,7 +232,7 @@ TEST_F(RLControllerHostTest, HeaderComesFirst) {
   ASSERT_FALSE(lines.empty());
   EXPECT_EQ(0u, lines[0].rfind("{\"type\":\"header\"", 0));
   // Schema 3 (D-23 §3(a), D-24 §2): the fg names and the snapshot stride.
-  EXPECT_EQ(3u, Field(lines[0], "schema"));
+  EXPECT_EQ(4u, Field(lines[0], "schema"));  // schema 4, 2026-11-29
   EXPECT_EQ(4u, Field(lines[0], "num_levels"));
   EXPECT_NE(std::string::npos,
             lines[0].find("\"fg\":[\"rocksdb.point.sst.probe\","
@@ -607,6 +662,179 @@ TEST_F(RLControllerHostTest, HAndSnapRecordsCarryTheWriteState) {
 
 // The controller host (plan WP2), registered as a listener when the DB
 // opens and attached afterwards, as db_bench does.
+// Schema 4 (2026-11-29): a flush_end carries its file's facts.
+TEST_F(RLControllerHostTest, FlushEndCarriesItsFilesFacts) {
+  OpenWithHostLog(BaseOptions());
+  WriteKeys(0, 100);
+  ASSERT_OK(Flush());
+  const std::vector<LiveFileMetaData> files = LiveFiles();
+  ASSERT_EQ(1u, files.size());
+  const std::string end = Records("flush_end").back();
+  SCOPED_TRACE(end);
+  const auto out = Rows(end, "out");
+  ASSERT_EQ(1u, out.size());
+  EXPECT_EQ(Facts(files[0]), out[0]);
+  EXPECT_EQ(100, out[0][3]);
+  EXPECT_EQ(static_cast<int64_t>(RLScanSampler::KeyPosition(Key(0))),
+            out[0][6]);
+}
+
+// Schema 4: a merge's job_end carries its records in and out, its inputs by
+// level and the facts of the files it adds; a trivial move's "out" is the
+// relinked file one level down, with its records.
+TEST_F(RLControllerHostTest, MergeEndCarriesInputsRecordsAndOutputs) {
+  OpenWithHostLog(BaseOptions());
+  WriteKeys(0, 200);
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+  for (int round = 0; round < 3; ++round) {
+    WriteKeys(round * 50, round * 50 + 80);  // overlapping L0 files
+    ASSERT_OK(Flush());
+  }
+  ASSERT_EQ("3,1", FilesPerLevel());
+  std::map<uint64_t, LiveFileMetaData> inputs;
+  for (const auto& f : LiveFiles()) {
+    inputs[f.file_number] = f;
+  }
+
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr, nullptr,
+                                        /*disallow_trivial_move=*/true));
+  const std::string end = Records("job_end").back();
+  SCOPED_TRACE(end);
+  uint64_t rin = 0;
+  const auto in = Rows(end, "in");
+  ASSERT_EQ(4u, in.size());
+  for (const auto& row : in) {
+    ASSERT_EQ(2u, row.size());
+    const LiveFileMetaData& f = inputs.at(static_cast<uint64_t>(row[1]));
+    EXPECT_EQ(f.level, row[0]);
+    rin += f.num_entries;
+  }
+  EXPECT_EQ(rin, Field(end, "rin"));
+  EXPECT_EQ(200u, Field(end, "rout"));  // 200 distinct keys survive
+  const std::vector<LiveFileMetaData> now = LiveFiles();
+  const auto out = Rows(end, "out");
+  ASSERT_EQ(now.size(), out.size());
+  for (size_t k = 0; k < now.size(); ++k) {
+    EXPECT_EQ(Facts(now[k]), out[k]);
+  }
+
+  WriteKeys(1000, 1050);
+  ASSERT_OK(Flush());
+  const LiveFileMetaData moved = LiveFiles().back();
+  ASSERT_EQ(0, moved.level);
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+  const std::string triv = Records("job_end").back();
+  SCOPED_TRACE(triv);
+  EXPECT_EQ(1u, Field(triv, "trivial"));
+  EXPECT_EQ(0u, Field(triv, "rin"));
+  const auto tout = Rows(triv, "out");
+  ASSERT_EQ(1u, tout.size());
+  std::vector<int64_t> expect = Facts(moved);
+  expect[0] = 1;
+  EXPECT_EQ(expect, tout[0]);
+}
+
+// Schema 4: a stamp carries every live file's facts.
+TEST_F(RLControllerHostTest, StampCarriesTheTree) {
+  OpenWithHostLog(BaseOptions());
+  WriteKeys(0, 100);
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(2);
+  WriteKeys(50, 120);
+  ASSERT_OK(Flush());
+  ASSERT_OK(host_log_->Stamp(db_.get(), "t", ""));
+  const std::string stamp = Records("stamp").back();
+  SCOPED_TRACE(stamp);
+  auto tree = Rows(stamp, "tree");
+  std::sort(tree.begin(), tree.end(),
+            [](const std::vector<int64_t>& a, const std::vector<int64_t>& b) {
+              return a[1] < b[1];
+            });
+  const std::vector<LiveFileMetaData> files = LiveFiles();
+  ASSERT_EQ(files.size(), tree.size());
+  for (size_t k = 0; k < files.size(); ++k) {
+    EXPECT_EQ(Facts(files[k]), tree[k]);
+  }
+}
+
+// Schema 4: one in `stride` forward seeks is followed; each sample's hidden
+// steps are the scan's own share of the per-level hidden-step counters.
+TEST_F(RLControllerHostTest, ScansAreSampledAtTheStride) {
+  OpenWithHostLog(BaseOptions());
+  // Keys whose first 8 bytes differ, so that their key positions do.
+  auto K = [](int i) {
+    char buffer[16];
+    snprintf(buffer, sizeof(buffer), "%08d", i);
+    return std::string(buffer);
+  };
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_OK(Put(K(i), "v"));
+  }
+  ASSERT_OK(Flush());
+  for (int i = 10; i < 20; ++i) {
+    ASSERT_OK(Put(K(i), "w"));  // newer copies in the memtable hide the file's
+  }
+  auto hidden_steps = [] {
+    uint64_t total = 0;
+    for (int level = 0; level < RLReadCounters::kMaxLevels; ++level) {
+      total += RLReadCounters::Get(level, RLReadCounter::kHiddenStep);
+    }
+    return total;
+  };
+
+  RLScanSampler::SetStride(1);
+  const uint64_t hidden_before = hidden_steps();
+  {
+    std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+    it->Seek(K(10));
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_TRUE(it->Valid());
+      it->Next();
+    }
+    ASSERT_TRUE(it->Valid());
+    it->Seek(K(50));
+    it->Next();
+    it->Next();
+    ASSERT_TRUE(it->Valid());
+  }
+  const uint64_t hidden = hidden_steps() - hidden_before;
+  RLScanSampler::SetStride(2);
+  {
+    std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+    for (int k = 0; k < 4; ++k) {
+      it->Seek(K(60 + k));
+    }
+  }
+  ASSERT_OK(host_log_->Stamp(db_.get(), "t", ""));
+  const std::vector<std::string> lines = Records("scans");
+  ASSERT_EQ(1u, lines.size());
+  SCOPED_TRACE(lines[0]);
+  EXPECT_EQ(0u, Field(lines[0], "dropped"));
+  const auto s = Rows(lines[0], "s");
+  ASSERT_EQ(4u, s.size());
+  auto pos = [&K](int i) {
+    return static_cast<int64_t>(RLScanSampler::KeyPosition(K(i)));
+  };
+  EXPECT_EQ((std::vector<int64_t>{pos(10), pos(14), 5}),
+            std::vector<int64_t>(s[0].begin(), s[0].begin() + 3));
+  EXPECT_EQ((std::vector<int64_t>{pos(50), pos(52), 3, 0}), s[1]);
+  EXPECT_GT(s[0][3], 0);
+  EXPECT_EQ(static_cast<int64_t>(hidden), s[0][3] + s[1][3]);
+  // Stride 2: two of the four seeks, each ending on the key it found.
+  EXPECT_EQ((std::vector<int64_t>{pos(60), pos(60), 1, 0}), s[2]);
+  EXPECT_EQ((std::vector<int64_t>{pos(62), pos(62), 1, 0}), s[3]);
+
+  // Stride 0 samples nothing and writes no scans line.
+  RLScanSampler::SetStride(0);
+  {
+    std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+    it->Seek(K(0));
+  }
+  ASSERT_OK(host_log_->Stamp(db_.get(), "t2", ""));
+  EXPECT_EQ(1u, Records("scans").size());
+}
+
 class RLControllerHostImplTest : public RLControllerHostTest {
  public:
   void OpenWithHost(Options options) {

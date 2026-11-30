@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "db/rl_scan_sampler.h"
 #include "rocksdb/listener.h"
 #include "rocksdb/rl_controller_host.h"
 #include "rocksdb/statistics.h"
@@ -84,6 +85,17 @@ Status RLReadHostOptions(DB* db, RLHostOptions* out);
 //   snap       "bw"
 //   stamp      "options"
 //
+// Schema 4 (2026-11-29; the live read model's inputs, additive): file facts
+// [level, number, bytes, records, smallest seqno, largest seqno, smallest
+// key, largest key] with keys as RLScanSampler::KeyPosition:
+//   header     "scan_stride"
+//   flush_end  "out" (its file)
+//   job_end    "rin", "rout" (records in and out), "in" [[level, number]...],
+//              "out" (every file the edit adds, trivial moves included)
+//   stamp      "tree" (every live file)
+//   scans      sampled scans drained after each flush_end, job_end and stamp:
+//              "stride", "dropped", "s" [[start, end, returned, hidden]...]
+//
 // Times are steady_clock microseconds (`t_us`), the clock of the due-since
 // values; the header and stamps also carry wall-clock micros (`wall_us`),
 // the event log's clock. Operation counts come from the DB's statistics, so
@@ -129,6 +141,8 @@ class RLHostLog : public EventListener {
   // The snapshot poller's loop.
   void PollSnapshots();
   void JobRecord(const CompactionJobInfo& info, bool end);
+  // Drains RLScanSampler into a "scans" line (schema 4); under mu_.
+  void ScanSamples();
   void HSample(DB* db, const char* cause, int job_id);
 
   // Guards everything below, and the order of lines in the file.
@@ -141,6 +155,7 @@ class RLHostLog : public EventListener {
   // The bytes and files each running flush has created (job id -> value).
   std::map<int, uint64_t> flush_bytes_;
   std::map<int, uint64_t> flush_files_;
+  std::vector<RLScanSample> scan_buffer_;  // ScanSamples' drain buffer
 
   // The snapshot poller: started by Open when the stride is positive,
   // stopped and joined by the destructor. It sleeps without mu_.

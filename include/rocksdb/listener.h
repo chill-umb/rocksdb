@@ -378,6 +378,24 @@ struct FlushJobInfo {
 
   // Information about blob files created during flush in Integrated BlobDB.
   std::vector<BlobFileAdditionInfo> blob_file_addition_infos;
+
+  // Research fork (live read-model inputs, host log schema 4, 2026-11-29):
+  // the flushed file's size and its smallest and largest user keys.
+  uint64_t rl_file_size = 0;
+  std::string rl_smallest_user_key;
+  std::string rl_largest_user_key;
+};
+
+// Research fork (host log schema 4): one file a compaction's edit adds, a
+// trivial move's relinked files included.
+struct RLCompactionOutputFile {
+  int level = 0;
+  uint64_t file_number = 0;
+  uint64_t file_size = 0;
+  SequenceNumber smallest_seqno = 0;
+  SequenceNumber largest_seqno = 0;
+  std::string smallest_user_key;
+  std::string largest_user_key;
 };
 
 struct CompactionFileInfo {
@@ -505,6 +523,10 @@ struct CompactionJobInfo {
   // was picked, in steady_clock microseconds. 0 if the level was not due or
   // the compaction was not picked automatically.
   uint64_t rl_start_level_due_since_micros = 0;
+  // Every file the job's edit adds, in edit order (host log schema 4,
+  // 2026-11-29). Their record counts are in table_properties, keyed by the
+  // same paths as output_files (input_files' for a trivial move).
+  std::vector<RLCompactionOutputFile> rl_outputs;
 };
 
 struct MemTableInfo {

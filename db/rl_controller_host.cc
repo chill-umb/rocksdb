@@ -20,6 +20,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/memtable.h"
 #include "db/rl_read_counters.h"
+#include "db/rl_scan_sampler.h"
 #include "db/write_controller.h"
 #include "rocksdb/db.h"
 #include "rocksdb/system_clock.h"
@@ -41,6 +42,12 @@ static_assert(static_cast<int>(RLReadCounter::kProbe) == 0 &&
 
 std::atomic<uint64_t> RLReadCounters::counters_[RLReadCounters::kMaxLevels]
                                                [RLReadCounters::kKinds] = {};
+
+std::atomic<uint64_t> RLScanSampler::stride_{0};
+std::atomic<uint64_t> RLScanSampler::seeks_{0};
+std::mutex RLScanSampler::mu_;
+std::vector<RLScanSample> RLScanSampler::queue_;
+uint64_t RLScanSampler::dropped_ = 0;
 
 uint64_t RLOperationCount(const Statistics& stats) {
   return stats.getTickerCount(NUMBER_KEYS_WRITTEN) +
@@ -203,17 +210,77 @@ WriteState ReadWriteState(DBImpl* impl) {
   return state;
 }
 
+// One file's facts (schema 4, 2026-11-29): [level, number, bytes, records,
+// smallest seqno, largest seqno, smallest key, largest key], keys as
+// RLScanSampler::KeyPosition; records -1 when RocksDB has no table
+// properties for the file.
+void AppendFileFacts(std::string* line, bool first, int level,
+                     uint64_t number, uint64_t bytes, int64_t records,
+                     uint64_t smallest_seqno, uint64_t largest_seqno,
+                     const Slice& smallest, const Slice& largest) {
+  line->append(first ? "[" : ",[")
+      .append(std::to_string(level))
+      .append(",")
+      .append(std::to_string(number))
+      .append(",")
+      .append(std::to_string(bytes))
+      .append(",")
+      .append(std::to_string(records))
+      .append(",")
+      .append(std::to_string(smallest_seqno))
+      .append(",")
+      .append(std::to_string(largest_seqno))
+      .append(",")
+      .append(std::to_string(RLScanSampler::KeyPosition(smallest)))
+      .append(",")
+      .append(std::to_string(RLScanSampler::KeyPosition(largest)))
+      .append("]");
+}
+
 // A merge's input files at the start and the output level (CompactionJobInfo's
 // rl_ fields, counted with its S and O) and, at the end, the files written.
+// Schema 4 adds at the end the records in and out, the inputs [[level,
+// number]...] and the facts of every file the edit adds ("out"; a trivial
+// move's relinked files, with their input records).
 void AppendJobFiles(std::string* line, const CompactionJobInfo& info,
                     bool end) {
   AppendField(line, "sn",
               static_cast<uint64_t>(info.rl_start_level_input_files));
   AppendField(line, "on",
               static_cast<uint64_t>(info.rl_output_level_input_files));
-  if (end) {
-    AppendField(line, "xn", info.stats.num_output_files);
+  if (!end) {
+    return;
   }
+  AppendField(line, "xn", info.stats.num_output_files);
+  AppendField(line, "rin", info.stats.num_input_records);
+  AppendField(line, "rout", info.stats.num_output_records);
+  // input_file_infos' level is the input level's index: 0 the start level,
+  // then the output level (leveled compaction has at most two).
+  line->append(",\"in\":[");
+  for (size_t k = 0; k < info.input_file_infos.size(); ++k) {
+    const CompactionFileInfo& f = info.input_file_infos[k];
+    const int level = f.level == 0 ? info.base_input_level : info.output_level;
+    line->append(k == 0 ? "[" : ",[")
+        .append(std::to_string(level))
+        .append(",")
+        .append(std::to_string(f.file_number))
+        .append("]");
+  }
+  line->append("],\"out\":[");
+  for (size_t k = 0; k < info.rl_outputs.size(); ++k) {
+    const RLCompactionOutputFile& f = info.rl_outputs[k];
+    int64_t records = -1;
+    if (k < info.output_files.size()) {
+      const auto tp = info.table_properties.find(info.output_files[k]);
+      if (tp != info.table_properties.end() && tp->second != nullptr) {
+        records = static_cast<int64_t>(tp->second->num_entries);
+      }
+    }
+    AppendFileFacts(line, k == 0, f.level, f.file_number, f.file_size, records,
+                    f.smallest_seqno, f.largest_seqno, f.smallest_user_key,
+                    f.largest_user_key);
+  }
+  line->append("]");
 }
 
 }  // namespace
@@ -235,7 +302,10 @@ Status RLHostLog::Open(const std::string& path,
   std::string line = Begin("header");
   // Schema 2 (D-21): each levels row gains the reopen counters. Schema 3
   // (D-23, D-24): the fg counters, flush records, snaps and hidden steps.
-  AppendField(&line, "schema", 3);
+  // Schema 4 (2026-11-29): file facts, merge inputs and records, the stamp
+  // tree and sampled scans (the live read model's inputs).
+  AppendField(&line, "schema", 4);
+  AppendField(&line, "scan_stride", RLScanSampler::Stride());
   AppendField(&line, "num_levels", static_cast<uint64_t>(num_levels));
   AppendField(&line, "t_us", CompactionPressureObserver::NowMicros());
   AppendField(&line, "wall_us", SystemClock::Default()->NowMicros());
@@ -310,6 +380,33 @@ void RLHostLog::PollSnapshots() {
     WriteLine(line);
     last = op;
   }
+}
+
+void RLHostLog::ScanSamples() {
+  const uint64_t dropped = RLScanSampler::Drain(&scan_buffer_);
+  if (scan_buffer_.empty() && dropped == 0) {
+    return;
+  }
+  std::string line = Begin("scans");
+  AppendField(&line, "t_us", CompactionPressureObserver::NowMicros());
+  AppendField(&line, "op", RLOperationCount(*statistics_));
+  AppendField(&line, "stride", RLScanSampler::Stride());
+  AppendField(&line, "dropped", dropped);
+  line.append(",\"s\":[");
+  for (size_t k = 0; k < scan_buffer_.size(); ++k) {
+    const RLScanSample& x = scan_buffer_[k];
+    line.append(k == 0 ? "[" : ",[")
+        .append(std::to_string(x.start))
+        .append(",")
+        .append(std::to_string(x.end))
+        .append(",")
+        .append(std::to_string(x.returned))
+        .append(",")
+        .append(std::to_string(x.hidden))
+        .append("]");
+  }
+  line.append("]");
+  WriteLine(line);
 }
 
 void RLHostLog::WriteLine(const std::string& line) {
@@ -405,8 +502,17 @@ void RLHostLog::OnFlushCompleted(DB* db, const FlushJobInfo& info) {
   flush_bytes_.erase(info.job_id);
   flush_files_.erase(info.job_id);
   AppendSteps(&line);
+  line.append(",\"out\":[");
+  if (info.rl_file_size > 0) {
+    AppendFileFacts(&line, true, 0, info.file_number, info.rl_file_size,
+                    static_cast<int64_t>(info.table_properties.num_entries),
+                    info.smallest_seqno, info.largest_seqno,
+                    info.rl_smallest_user_key, info.rl_largest_user_key);
+  }
+  line.append("]");
   WriteLine(line);
   HSample(db, "flush", info.job_id);
+  ScanSamples();
 }
 
 void RLHostLog::OnCompactionBegin(DB* /*db*/, const CompactionJobInfo& info) {
@@ -420,6 +526,7 @@ void RLHostLog::OnCompactionCompleted(DB* db, const CompactionJobInfo& info) {
   if (info.status.ok()) {
     HSample(db, "compaction", info.job_id);
   }
+  ScanSamples();
 }
 
 Status RLHostLog::Stamp(DB* db, const std::string& name,
@@ -468,8 +575,21 @@ Status RLHostLog::Stamp(DB* db, const std::string& name,
   }
   line.append("}");
   AppendOptions(&line, options);
+  // Schema 4: every live file's facts, the tree the live read model starts
+  // from (records are 0 for files whose stats RocksDB has not loaded).
+  std::vector<LiveFileMetaData> files;
+  db->GetLiveFilesMetaData(&files);
+  line.append(",\"tree\":[");
+  for (size_t k = 0; k < files.size(); ++k) {
+    const LiveFileMetaData& f = files[k];
+    AppendFileFacts(&line, k == 0, f.level, f.file_number, f.size,
+                    static_cast<int64_t>(f.num_entries), f.smallest_seqno,
+                    f.largest_seqno, f.smallestkey, f.largestkey);
+  }
+  line.append("]");
   line.append(extra);
   WriteLine(line);
+  ScanSamples();
   return write_failed_ ? Status::IOError("RLHostLog: a record was lost")
                        : Status::OK();
 }

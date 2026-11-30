@@ -1172,6 +1172,9 @@ std::unique_ptr<FlushJobInfo> FlushJob::GetFlushJobInfo() const {
   info->smallest_seqno = meta_.fd.smallest_seqno;
   info->largest_seqno = meta_.fd.largest_seqno;
   info->table_properties = table_properties_;
+  info->rl_file_size = meta_.fd.GetFileSize();
+  info->rl_smallest_user_key = meta_.smallest.user_key().ToString();
+  info->rl_largest_user_key = meta_.largest.user_key().ToString();
   info->flush_reason = flush_reason_;
   info->blob_compression_type = mutable_cf_options_.blob_compression_type;
 
