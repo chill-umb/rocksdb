@@ -13,6 +13,7 @@
 #include <string>
 
 #include "db/db_impl/db_impl.h"
+#include "db/rl_cost_sampler.h"
 #include "db/rl_read_counters.h"
 #include "db/rl_scan_sampler.h"
 #include "db/rl_scan_timer.h"
@@ -162,6 +163,7 @@ class DBIter final : public Iterator {
     }
     RecordTick(statistics_, NO_ITERATOR_DELETED);
     RLScanEnd();  // before the reset takes the last position's "less one"
+    RLCostScanEnd();
     ResetInternalKeysSkippedCounter();
     local_stats_.BumpGlobalStatistics(statistics_);
     RLFlushHiddenSteps();
@@ -552,6 +554,85 @@ class DBIter final : public Iterator {
         total > rl_sample_hidden0_ ? total - rl_sample_hidden0_ : 0;
     RLScanSampler::Push(rl_sample_);
   }
+  // Research fork (host log schema 5, 2026-12-15): the cost-sampled scan
+  // this iterator is in (RLCostSampler): its bucket, and over its timed Next
+  // calls (one in RLCostSampler::NextStride(), from a rotating first one) the
+  // time spent inside them and the entries they reached (returned plus the
+  // hidden steps taken inside them).
+  bool rl_cost_sampling_ = false;
+  RLCostBucket rl_cost_bucket_ = RLCostBucket::kQuiet;
+  uint64_t rl_cost_next_nanos_ = 0;
+  uint64_t rl_cost_steps_ = 0;
+  uint32_t rl_cost_next_stride_ = 1;
+  uint32_t rl_cost_next_skip_ = 0;
+  // At the start of a forward seek: ends the sampled scan in progress and
+  // decides whether this one is sampled.
+  bool RLCostScanBegin() {
+    RLCostScanEnd();
+    RLCostBucket bucket = RLCostBucket::kQuiet;
+    if (RLCostSampler::Decide(RLCostOp::kScan, &bucket) == 0) {
+      return false;
+    }
+    rl_cost_sampling_ = true;
+    rl_cost_bucket_ = bucket;
+    rl_cost_next_nanos_ = 0;
+    rl_cost_steps_ = 0;
+    rl_cost_next_stride_ = RLCostSampler::NextStride();
+    rl_cost_next_skip_ = RLCostSampler::NextScanPhase(rl_cost_next_stride_);
+    return true;
+  }
+  void RLCostScanEnd() {
+    if (!rl_cost_sampling_) {
+      return;
+    }
+    rl_cost_sampling_ = false;
+    if (rl_cost_steps_ > 0) {
+      RLCostSampler::Record(RLCostMetric::kScanSteps, rl_cost_bucket_,
+                            rl_cost_next_nanos_, rl_cost_steps_);
+    }
+  }
+  // Whether this Next of a sampled scan is one of its timed ones.
+  bool RLCostTimeThisNext() {
+    if (!rl_cost_sampling_) {
+      return false;
+    }
+    if (rl_cost_next_skip_ > 0) {
+      --rl_cost_next_skip_;
+      return false;
+    }
+    rl_cost_next_skip_ = rl_cost_next_stride_ - 1;
+    return true;
+  }
+  // A timed Next of a sampled scan: the time inside the call only (the time
+  // between calls is the application's), the entry it returned and the
+  // hidden steps taken inside it (counted outside the timed interval).
+  class RLCostNextScope {
+   public:
+    explicit RLCostNextScope(DBIter* it)
+        : it_(it->RLCostTimeThisNext() ? it : nullptr) {
+      if (it_ != nullptr) {
+        hidden0_ = it_->RLLevelHidden();
+        start_ = RLCostSampler::Now();
+      }
+    }
+    ~RLCostNextScope() {
+      if (it_ == nullptr) {
+        return;
+      }
+      it_->rl_cost_next_nanos_ +=
+          RLCostSampler::Elapsed(start_, RLCostSampler::Now());
+      const uint64_t hidden1 = it_->RLLevelHidden();
+      it_->rl_cost_steps_ += (it_->valid_ ? 1 : 0) +
+                             (hidden1 > hidden0_ ? hidden1 - hidden0_ : 0);
+    }
+    RLCostNextScope(const RLCostNextScope&) = delete;
+    RLCostNextScope& operator=(const RLCostNextScope&) = delete;
+
+   private:
+    DBIter* const it_;
+    uint64_t hidden0_ = 0;
+    uint64_t start_ = 0;
+  };
   void RLFlushHiddenSteps() {
     for (int level = 0; level < RLReadCounters::kMaxLevels; ++level) {
       if (rl_hidden_[level + 1] > 0) {

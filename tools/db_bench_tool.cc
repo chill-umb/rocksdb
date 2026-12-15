@@ -961,6 +961,13 @@ DEFINE_uint64(rl_scan_sample_stride, 0,
               "key, entries returned and hidden steps to the --rl_host_log's "
               "\"scans\" lines (db/rl_scan_sampler.h); 0 samples none.");
 
+DEFINE_uint64(rl_cost_sample_stride, 0,
+              "Research fork (host log schema 5, 2026-12-15): time one in "
+              "this many Gets, Puts and forward user seeks (more in a rare "
+              "background state) and write the sums to the --rl_host_log's "
+              "\"cost\" lines (db/rl_cost_sampler.h); 0 samples none. Native "
+              "arms keep 0.");
+
 DEFINE_string(rl_plugin, "",
               "Research fork (plan WP2): the controller plugin to load, e.g. "
               "build-controller/librl_controller.so. Created at the first "
@@ -3515,6 +3522,7 @@ class Benchmark {
     if (!FLAGS_rl_host_log.empty()) {
       // Before the log's header, which records the stride.
       RLScanSampler::SetStride(FLAGS_rl_scan_sample_stride);
+      RLCostSampler::SetStride(FLAGS_rl_cost_sample_stride);
       // Operation counts come from dbstats, and stamps read one DB.
       Status s = FLAGS_num_multi_db > 1
                      ? Status::NotSupported("--rl_host_log with --num_multi_db")

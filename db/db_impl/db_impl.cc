@@ -53,6 +53,7 @@
 #include "db/merge_context.h"
 #include "db/periodic_task_scheduler.h"
 #include "db/range_tombstone_fragmenter.h"
+#include "db/rl_cost_sampler.h"
 #include "db/rl_scan_timer.h"
 #include "db/table_cache.h"
 #include "db/table_properties_collector.h"
@@ -2590,6 +2591,8 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
 
   PERF_CPU_TIMER_GUARD(get_cpu_nanos, immutable_db_options_.clock);
   StopWatch sw(immutable_db_options_.clock, stats_, DB_GET);
+  // Research fork (host log schema 5): a sampled Get's timings.
+  RLGetCostScope rl_get_cost;
   PERF_TIMER_GUARD(get_snapshot_time);
 
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(
@@ -2697,6 +2700,9 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
   bool done = false;
   std::string* timestamp =
       ucmp->timestamp_size() > 0 ? get_impl_options.timestamp : nullptr;
+  RLGetSampleCtx* const rl_get_inner = rl_get_cost.inner();
+  const uint64_t rl_mt_start =
+      rl_get_inner != nullptr ? RLCostSampler::Now() : 0;
   if (!skip_memtable) {
     // Get value associated with key
     if (get_impl_options.get_value) {
@@ -2755,6 +2761,14 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
       ReturnAndCleanupSuperVersion(cfd, sv);
       return s;
     }
+  }
+  if (rl_get_inner != nullptr) {
+    // The memtable and immutable memtables' lookup: one timed part.
+    const uint64_t dt =
+        RLCostSampler::Elapsed(rl_mt_start, RLCostSampler::Now());
+    rl_get_inner->mt_nanos += dt;
+    rl_get_inner->inner_calls += 1;
+    RLCostSampler::Record(RLCostMetric::kMemtable, rl_get_inner->bucket, dt);
   }
   TEST_SYNC_POINT("DBImpl::GetImpl:PostMemTableGet:0");
   TEST_SYNC_POINT("DBImpl::GetImpl:PostMemTableGet:1");

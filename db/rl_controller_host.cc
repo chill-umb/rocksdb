@@ -49,6 +49,70 @@ std::mutex RLScanSampler::mu_;
 std::vector<RLScanSample> RLScanSampler::queue_;
 uint64_t RLScanSampler::dropped_ = 0;
 
+std::atomic<uint64_t> RLCostSampler::stride_{0};
+std::atomic<uint64_t> RLCostSampler::rare_stride_{
+    RLCostSampler::kDefaultRareStride};
+std::atomic<uint32_t> RLCostSampler::next_stride_{
+    RLCostSampler::kDefaultNextStride};
+std::atomic<uint64_t> RLCostSampler::clock_pair_ns_{0};
+std::atomic<uint64_t> RLCostSampler::active_{0};
+std::atomic<uint64_t> RLCostSampler::nanos_[RLCostSampler::kMetrics]
+                                           [RLCostSampler::kBuckets] = {};
+std::atomic<uint64_t> RLCostSampler::count_[RLCostSampler::kMetrics]
+                                           [RLCostSampler::kBuckets] = {};
+std::atomic<uint64_t> RLCostSampler::multi_jobs_[RLCostSampler::kMetrics] =
+    {};
+std::atomic<uint64_t> RLCostSampler::taken_[RLCostSampler::kOps]
+                                           [RLCostSampler::kBuckets] = {};
+thread_local RLCostSampler::Tls RLCostSampler::tls_;
+
+void RLCostSampler::CalibrateClockPair() {
+  constexpr size_t kReads = 10000;
+  std::vector<uint64_t> gaps(kReads);
+  uint64_t previous = Now();
+  for (size_t i = 0; i < kReads; ++i) {
+    const uint64_t now = Now();
+    gaps[i] = now - previous;
+    previous = now;
+  }
+  std::nth_element(gaps.begin(), gaps.begin() + kReads / 2, gaps.end());
+  SetClockPairNanos(gaps[kReads / 2]);
+}
+
+bool RLCostSampler::Drain(RLCostSnapshot* out) {
+  bool any = false;
+  for (int m = 0; m < kMetrics; ++m) {
+    for (int b = 0; b < kBuckets; ++b) {
+      out->nanos[m][b] = nanos_[m][b].exchange(0, std::memory_order_relaxed);
+      out->count[m][b] = count_[m][b].exchange(0, std::memory_order_relaxed);
+      any = any || out->count[m][b] > 0;
+    }
+    out->multi_jobs[m] = multi_jobs_[m].exchange(0, std::memory_order_relaxed);
+  }
+  for (auto& op : taken_) {
+    for (auto& bucket : op) {
+      bucket.store(0, std::memory_order_relaxed);
+    }
+  }
+  return any;
+}
+
+void RLCostSampler::Reset() {
+  RLCostSnapshot discard;
+  Drain(&discard);
+  active_.store(0, std::memory_order_relaxed);
+  stride_.store(0, std::memory_order_relaxed);
+  rare_stride_.store(kDefaultRareStride, std::memory_order_relaxed);
+  next_stride_.store(kDefaultNextStride, std::memory_order_relaxed);
+  clock_pair_ns_.store(0, std::memory_order_relaxed);
+  // The calling thread's sampling position (other threads keep theirs).
+  tls_.tick[0] = tls_.tick[1] = tls_.tick[2] = 0;
+  tls_.coarse[0] = tls_.coarse[1] = tls_.coarse[2] = 0;
+  tls_.samples[0] = tls_.samples[1] = tls_.samples[2] = 0;
+  tls_.put_delay_ns = 0;
+  tls_.next_phase = 0;
+}
+
 uint64_t RLOperationCount(const Statistics& stats) {
   return stats.getTickerCount(NUMBER_KEYS_WRITTEN) +
          stats.getTickerCount(NUMBER_KEYS_READ) +
@@ -299,13 +363,19 @@ Status RLHostLog::Open(const std::string& path,
   }
   std::shared_ptr<RLHostLog> log(new RLHostLog(file, std::move(statistics),
                                                num_levels, snapshot_stride));
+  if (RLCostSampler::Enabled()) {
+    RLCostSampler::CalibrateClockPair();
+  }
   std::string line = Begin("header");
   // Schema 2 (D-21): each levels row gains the reopen counters. Schema 3
   // (D-23, D-24): the fg counters, flush records, snaps and hidden steps.
   // Schema 4 (2026-11-29): file facts, merge inputs and records, the stamp
-  // tree and sampled scans (the live read model's inputs).
-  AppendField(&line, "schema", 4);
+  // tree and sampled scans (the live read model's inputs). Schema 5
+  // (2026-12-15): sampled foreground timings (cost lines).
+  AppendField(&line, "schema", 5);
   AppendField(&line, "scan_stride", RLScanSampler::Stride());
+  AppendField(&line, "cost_stride", RLCostSampler::Stride());
+  AppendField(&line, "cost_clk_ns", RLCostSampler::ClockPairNanos());
   AppendField(&line, "num_levels", static_cast<uint64_t>(num_levels));
   AppendField(&line, "t_us", CompactionPressureObserver::NowMicros());
   AppendField(&line, "wall_us", SystemClock::Default()->NowMicros());
@@ -348,7 +418,25 @@ RLHostLog::~RLHostLog() {
     poller_cv_.notify_all();
     poller_.join();
   }
+  // Jobs that never reported their end leave RLCostSampler's counts.
+  for (const auto& job : active_jobs_) {
+    RLCostSampler::OnJobEnd(job.second);
+  }
   fclose(file_);
+}
+
+void RLHostLog::JobBegins(int job_id, RLJobKind kind) {
+  if (active_jobs_.emplace(job_id, kind).second) {
+    RLCostSampler::OnJobBegin(kind);
+  }
+}
+
+void RLHostLog::JobEnds(int job_id) {
+  const auto it = active_jobs_.find(job_id);
+  if (it != active_jobs_.end()) {
+    RLCostSampler::OnJobEnd(it->second);
+    active_jobs_.erase(it);
+  }
 }
 
 void RLHostLog::AppendSteps(std::string* line) const {
@@ -379,7 +467,35 @@ void RLHostLog::PollSnapshots() {
     AppendField(&line, "bw", statistics_->getTickerCount(BYTES_WRITTEN));
     WriteLine(line);
     last = op;
+    if (op >= last_cost_op_ + kCostDrainOps) {
+      CostSamples();
+      last_cost_op_ = op;
+    }
   }
+}
+
+void RLHostLog::CostSamples() {
+  RLCostSnapshot snap;
+  if (!RLCostSampler::Drain(&snap)) {
+    return;
+  }
+  std::string line = Begin("cost");
+  AppendField(&line, "t_us", CompactionPressureObserver::NowMicros());
+  AppendField(&line, "op", RLOperationCount(*statistics_));
+  AppendField(&line, "clk_ns", RLCostSampler::ClockPairNanos());
+  line.append(",\"m\":[");
+  for (int m = 0; m < RLCostSnapshot::kMetrics; ++m) {
+    line.append(m == 0 ? "[" : ",[");
+    for (int b = 0; b < RLCostSnapshot::kBuckets; ++b) {
+      line.append(b == 0 ? "" : ",")
+          .append(std::to_string(snap.nanos[m][b]))
+          .append(",")
+          .append(std::to_string(snap.count[m][b]));
+    }
+    line.append(",").append(std::to_string(snap.multi_jobs[m])).append("]");
+  }
+  line.append("]");
+  WriteLine(line);
 }
 
 void RLHostLog::ScanSamples() {
@@ -473,6 +589,7 @@ void RLHostLog::JobRecord(const CompactionJobInfo& info, bool end) {
 
 void RLHostLog::OnFlushBegin(DB* /*db*/, const FlushJobInfo& info) {
   std::lock_guard<std::mutex> lock(mu_);
+  JobBegins(info.job_id, RLJobKind::kFlush);
   std::string line = Begin("flush_begin");
   AppendField(&line, "job", static_cast<uint64_t>(info.job_id));
   AppendField(&line, "t_us", CompactionPressureObserver::NowMicros());
@@ -492,6 +609,7 @@ void RLHostLog::OnTableFileCreated(const TableFileCreationInfo& info) {
 
 void RLHostLog::OnFlushCompleted(DB* db, const FlushJobInfo& info) {
   std::lock_guard<std::mutex> lock(mu_);
+  JobEnds(info.job_id);
   // The flush's files were created, and counted, before it installed them.
   std::string line = Begin("flush_end");
   AppendField(&line, "job", static_cast<uint64_t>(info.job_id));
@@ -517,11 +635,16 @@ void RLHostLog::OnFlushCompleted(DB* db, const FlushJobInfo& info) {
 
 void RLHostLog::OnCompactionBegin(DB* /*db*/, const CompactionJobInfo& info) {
   std::lock_guard<std::mutex> lock(mu_);
+  if (info.stats.num_input_files_trivially_moved == 0) {
+    JobBegins(info.job_id, info.base_input_level == 0 ? RLJobKind::kL0
+                                                      : RLJobKind::kDeep);
+  }
   JobRecord(info, /*end=*/false);
 }
 
 void RLHostLog::OnCompactionCompleted(DB* db, const CompactionJobInfo& info) {
   std::lock_guard<std::mutex> lock(mu_);
+  JobEnds(info.job_id);
   JobRecord(info, /*end=*/true);
   if (info.status.ok()) {
     HSample(db, "compaction", info.job_id);
@@ -543,6 +666,8 @@ Status RLHostLog::Stamp(DB* db, const std::string& name,
   if (!RLReadHostOptions(db, &options).ok()) {
     write_failed_ = true;
   }
+  // Schema 5: the samples taken before the stamp are written before it.
+  CostSamples();
   std::string line = Begin("stamp");
   line.append(",\"name\":\"").append(name).append("\"");
   AppendField(&line, "t_us", CompactionPressureObserver::NowMicros());
@@ -788,10 +913,20 @@ Status RLControllerHostImpl::SetOptionsLocked(const std::vector<double>& m,
     snprintf(buffer, sizeof(buffer), "%.17g", m[i]);
     vector.append(i == 0 ? "" : ":").append(buffer);
   }
-  return db_->SetOptions(
+  // Research fork (host log schema 5): every SetOptions is timed while the
+  // cost stride is positive (c_set).
+  const bool timed = RLCostSampler::Enabled();
+  const RLCostBucket bucket = RLCostSampler::CurrentBucket();
+  const uint64_t start = timed ? RLCostSampler::Now() : 0;
+  Status s = db_->SetOptions(
       db_->DefaultColumnFamily(),
       {{"level_target_multipliers", vector},
        {"level0_file_num_compaction_trigger", std::to_string(k0)}});
+  if (timed) {
+    RLCostSampler::Record(RLCostMetric::kSetOptions, bucket,
+                          RLCostSampler::Elapsed(start, RLCostSampler::Now()));
+  }
+  return s;
 }
 
 bool RLControllerHostImpl::Apply(const std::vector<double>& m, int k0,

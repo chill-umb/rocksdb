@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "db/rl_cost_sampler.h"
 #include "db/rl_scan_sampler.h"
 #include "rocksdb/listener.h"
 #include "rocksdb/rl_controller_host.h"
@@ -96,6 +97,17 @@ Status RLReadHostOptions(DB* db, RLHostOptions* out);
 //   scans      sampled scans drained after each flush_end, job_end and stamp:
 //              "stride", "dropped", "s" [[start, end, returned, hidden]...]
 //
+// Schema 5 (2026-12-15; online prices, additive): sampled foreground timings
+// (db/rl_cost_sampler.h):
+//   header     "cost_stride" and "cost_clk_ns" (the clock read subtracted
+//              from every timed interval)
+//   cost       the samples since the last cost line, drained every
+//              kCostDrainOps operations by the snapshot poller and before
+//              each stamp; none while the stride is 0: "op", "t_us",
+//              "clk_ns", "m" (RLCostMetric order, 13 rows), each row
+//              [nanos, count] per bucket (quiet, l0, deep, flush, multi),
+//              then the multi bucket's job count summed per unit
+//
 // Times are steady_clock microseconds (`t_us`), the clock of the due-since
 // values; the header and stamps also carry wall-clock micros (`wall_us`),
 // the event log's clock. Operation counts come from the DB's statistics, so
@@ -106,6 +118,10 @@ Status RLReadHostOptions(DB* db, RLHostOptions* out);
 // operation counts never decrease. Callbacks run without the DB mutex.
 class RLHostLog : public EventListener {
  public:
+  // The snapshot poller writes a cost line once the operation count has
+  // advanced this far since the last (four per 64,000-operation window).
+  static constexpr uint64_t kCostDrainOps = 16000;
+
   // Creates (truncating) `path` and writes the header.
   // `snapshot_stride` is the snap records' stride in operations; 0 writes
   // none.
@@ -143,6 +159,12 @@ class RLHostLog : public EventListener {
   void JobRecord(const CompactionJobInfo& info, bool end);
   // Drains RLScanSampler into a "scans" line (schema 4); under mu_.
   void ScanSamples();
+  // Drains RLCostSampler into a "cost" line (schema 5); under mu_.
+  void CostSamples();
+  // The background job a callback starts or ends, counted for
+  // RLCostSampler's buckets (trivial moves are not); under mu_.
+  void JobBegins(int job_id, RLJobKind kind);
+  void JobEnds(int job_id);
   void HSample(DB* db, const char* cause, int job_id);
 
   // Guards everything below, and the order of lines in the file.
@@ -156,6 +178,11 @@ class RLHostLog : public EventListener {
   std::map<int, uint64_t> flush_bytes_;
   std::map<int, uint64_t> flush_files_;
   std::vector<RLScanSample> scan_buffer_;  // ScanSamples' drain buffer
+  // The jobs counted in RLCostSampler (job id -> kind), so each is uncounted
+  // once, and the rest when the log closes.
+  std::map<int, RLJobKind> active_jobs_;
+  // The operation count at the last cost line the poller wrote.
+  uint64_t last_cost_op_ = 0;
 
   // The snapshot poller: started by Open when the stride is positive,
   // stopped and joined by the destructor. It sleeps without mu_.

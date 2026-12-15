@@ -40,6 +40,7 @@
 #include "db/merge_context.h"
 #include "db/merge_helper.h"
 #include "db/pinned_iterators_manager.h"
+#include "db/rl_cost_sampler.h"
 #include "db/rl_read_counters.h"
 #include "db/table_cache.h"
 #include "db/version_builder.h"
@@ -1419,6 +1420,9 @@ void LevelIterator::TrySetDeleteRangeSentinel(const Slice& boundary_key) {
 }
 
 void LevelIterator::Seek(const Slice& target) {
+  // Research fork (schema 5): this level's seek, when a sampled scan's.
+  RLRunSeekCostScope rl_run_seek(caller_ != TableReaderCaller::kCompaction,
+                                 level_);
   prefix_exhausted_ = false;
   ClearSentinel();
   // Check whether the seek key fall under the same file
@@ -1557,6 +1561,8 @@ void LevelIterator::SeekForPrev(const Slice& target) {
 }
 
 void LevelIterator::SeekToFirst() {
+  RLRunSeekCostScope rl_run_seek(caller_ != TableReaderCaller::kCompaction,
+                                 level_);
   prefix_exhausted_ = false;
   ClearSentinel();
   InitFileIterator(0);
@@ -2776,6 +2782,13 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
                 storage_info_.num_non_empty_levels_,
                 &storage_info_.file_indexer_, user_comparator(),
                 internal_comparator());
+  // Research fork (host log schema 5): an inner-timed Get's probes. Each
+  // runs from the end of the one before, after its bookkeeping (from here for
+  // the first), to the end of its table lookup, so the file pick is in it and
+  // the sampler's own work is not.
+  RLGetSampleCtx* const rl_cost =
+      RLCostSampler::Enabled() ? RLCostSampler::CurrentGet() : nullptr;
+  uint64_t rl_probe_start = rl_cost != nullptr ? RLCostSampler::Now() : 0;
   FdWithKeyRange* f = fp.GetNextFile();
 
   while (f != nullptr) {
@@ -2802,6 +2815,13 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
     RLReadCounters::Add(rl_level, RLReadCounter::kProbe);
     get_context.rl_filter_passed = false;
     get_context.rl_filter_hit = false;
+    uint64_t rl_reopens0 = 0;
+    uint64_t rl_reopen_nanos0 = 0;
+    if (rl_cost != nullptr) {
+      rl_reopens0 = RLReadCounters::Get(rl_level, RLReadCounter::kGetReopen);
+      rl_reopen_nanos0 =
+          RLReadCounters::Get(rl_level, RLReadCounter::kReopenNanos);
+    }
     *status = table_cache_->Get(
         read_options, *internal_comparator(), *f->file_metadata, ikey,
         &get_context, mutable_cf_options_,
@@ -2809,6 +2829,34 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
         IsFilterSkipped(static_cast<int>(fp.GetHitFileLevel()),
                         fp.IsHitFileLastInLevel()),
         fp.GetHitFileLevel(), max_file_size_for_l0_meta_pin_);
+    if (rl_cost != nullptr) {
+      const uint64_t dt =
+          RLCostSampler::Elapsed(rl_probe_start, RLCostSampler::Now());
+      const uint64_t reopens =
+          RLReadCounters::Get(rl_level, RLReadCounter::kGetReopen) -
+          rl_reopens0;
+      const uint64_t reopen_nanos =
+          reopens == 0
+              ? 0
+              : RLReadCounters::Get(rl_level, RLReadCounter::kReopenNanos) -
+                    rl_reopen_nanos0;
+      rl_cost->reopen_nanos += reopen_nanos;
+      rl_cost->probe_nanos += dt > reopen_nanos ? dt - reopen_nanos : 0;
+      rl_cost->inner_calls += 1;
+      if (reopens == 0) {
+        // A probe whose table reopened is the reopen's time, not a probe's.
+        if (get_context.rl_filter_passed) {
+          RLCostSampler::Record(RLCostMetric::kProbePos, rl_cost->bucket, dt);
+        } else {
+          RLCostSampler::Record(RLCostMetric::kProbeNeg, rl_cost->bucket, dt);
+          if (rl_level == 0) {
+            RLCostSampler::Record(RLCostMetric::kProbeNegL0, rl_cost->bucket,
+                                  dt);
+          }
+        }
+      }
+      rl_probe_start = RLCostSampler::Now();
+    }
     if (get_context.rl_filter_passed) {
       RLReadCounters::Add(rl_level, RLReadCounter::kFilterPass);
     }

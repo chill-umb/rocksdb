@@ -1521,6 +1521,9 @@ per_level_read_counters_test: $(OBJ_DIR)/db/per_level_read_counters_test.o $(TES
 rl_controller_host_test: $(OBJ_DIR)/db/rl_controller_host_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
+rl_cost_sampler_test: $(OBJ_DIR)/db/rl_cost_sampler_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
 rl_zero_overlap_test: $(OBJ_DIR)/db/rl_zero_overlap_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 

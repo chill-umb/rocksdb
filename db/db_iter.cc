@@ -170,6 +170,7 @@ void DBIter::Next() {
   assert(valid_);
   assert(status_.ok());
 
+  RLCostNextScope rl_cost_next(this);  // research fork (schema 5)
   PERF_COUNTER_ADD(iter_next_count, 1);
   PERF_CPU_TIMER_GUARD(iter_next_cpu_nanos, clock_);
   // Release temporarily pinned blocks from last operation
@@ -750,6 +751,7 @@ bool DBIter::MergeValuesNewToOld() {
 
 void DBIter::Prev() {
   RLScanEnd();  // research fork: a reverse step ends a sampled scan
+  RLCostScanEnd();
   assert(valid_);
   assert(status_.ok());
 
@@ -1645,6 +1647,9 @@ void DBIter::Prepare(const MultiScanArgs& scan_opts) {
 
 void DBIter::Seek(const Slice& target) {
   RLScanBegin(RLScanSampler::KeyPosition(target));
+  // Research fork (host log schema 5): a cost-sampled scan's seek.
+  const bool rl_cost_sampled = RLCostScanBegin();  // sets rl_cost_bucket_
+  RLScanSeekCostScope rl_cost_seek(rl_cost_sampled, rl_cost_bucket_);
   PERF_COUNTER_ADD(iter_seek_count, 1);
   PERF_CPU_TIMER_GUARD(iter_seek_cpu_nanos, clock_);
   StopWatch sw(clock_, statistics_, DB_SEEK);
@@ -1764,6 +1769,7 @@ void DBIter::Seek(const Slice& target) {
 
 void DBIter::SeekForPrev(const Slice& target) {
   RLScanEnd();  // research fork: a reverse step ends a sampled scan
+  RLCostScanEnd();
   PERF_COUNTER_ADD(iter_seek_count, 1);
   PERF_CPU_TIMER_GUARD(iter_seek_cpu_nanos, clock_);
   StopWatch sw(clock_, statistics_, DB_SEEK);
@@ -1840,6 +1846,8 @@ void DBIter::SeekToFirst() {
     return;
   }
   RLScanBegin(0);
+  const bool rl_cost_sampled = RLCostScanBegin();  // sets rl_cost_bucket_
+  RLScanSeekCostScope rl_cost_seek(rl_cost_sampled, rl_cost_bucket_);
   PERF_COUNTER_ADD(iter_seek_count, 1);
   PERF_CPU_TIMER_GUARD(iter_seek_cpu_nanos, clock_);
   // Don't use iter_::Seek() if we set a prefix extractor
@@ -1890,6 +1898,7 @@ void DBIter::SeekToFirst() {
 
 void DBIter::SeekToLast() {
   RLScanEnd();  // research fork: a reverse step ends a sampled scan
+  RLCostScanEnd();
   if (iterate_upper_bound_ != nullptr) {
     // Seek to last key strictly less than ReadOptions.iterate_upper_bound.
     SeekForPrev(*iterate_upper_bound_);

@@ -8,6 +8,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include "table/block_based/block_based_table_iterator.h"
 
+#include "db/rl_cost_sampler.h"
 #include "db/rl_read_counters.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -44,11 +45,16 @@ void BlockBasedTableIterator::SeekImpl(const Slice* target,
   // issues when a scan crosses a file boundary inside one level; ticking
   // there charged a second "run" for the same level. LevelIterator counts
   // its own SeekToFirst/SeekToLast once per level instead.
-  if (target != nullptr &&
-      lookup_context_.caller != TableReaderCaller::kCompaction) {
+  const bool rl_run_seek_counted =
+      target != nullptr &&
+      lookup_context_.caller != TableReaderCaller::kCompaction;
+  if (rl_run_seek_counted) {
     RecordTick(table_->GetStatistics(), SORTED_RUN_SEEK);
     RLReadCounters::Add(read_counter_level_, RLReadCounter::kSeek);
   }
+  // Research fork (host log schema 5): an L0 table's run seek in a sampled
+  // scan (inside a LevelIterator's seek, the level's scope times it).
+  RLRunSeekCostScope rl_run_seek(rl_run_seek_counted, read_counter_level_);
   // TODO(hx235): set `seek_key_prefix_for_readahead_trimming_`
   // even when `target == nullptr` that is when `SeekToFirst()` is called
   if (!multi_scan_status_.ok()) {

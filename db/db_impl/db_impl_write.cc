@@ -11,6 +11,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
 #include "db/event_helpers.h"
+#include "db/rl_cost_sampler.h"
 #include "logging/logging.h"
 #include "memtable/wbwi_memtable.h"
 #include "monitoring/perf_context_imp.h"
@@ -375,6 +376,9 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
                          PreReleaseCallback* pre_release_callback,
                          PostMemTableCallback* post_memtable_callback,
                          std::shared_ptr<WriteBatchWithIndex> wbwi) {
+  // Research fork (host log schema 5): a sampled write's time, less any
+  // write delay (DelayWrite adds it).
+  RLPutCostScope rl_put_cost;
   assert(!seq_per_batch_ || batch_cnt != 0);
   assert(my_batch == nullptr || my_batch->Count() == 0 ||
          write_options.protection_bytes_per_key == 0 ||
@@ -2281,6 +2285,7 @@ Status DBImpl::DelayWrite(uint64_t num_bytes, WriteThread& write_thread,
         InternalStats::kIntStatsWriteStallMicros, time_delayed);
     RecordTick(stats_, STALL_MICROS, time_delayed);
     RecordInHistogram(stats_, WRITE_STALL, time_delayed);
+    RLCostSampler::AddPutDelay(time_delayed * 1000);  // research fork
   }
 
   // If DB is not in read-only mode and write_controller is not stopping
