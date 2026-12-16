@@ -104,7 +104,7 @@ Status RLReadHostOptions(DB* db, RLHostOptions* out);
 //   cost       the samples since the last cost line, drained every
 //              kCostDrainOps operations by the snapshot poller and before
 //              each stamp; none while the stride is 0: "op", "t_us",
-//              "clk_ns", "m" (RLCostMetric order, 13 rows), each row
+//              "clk_ns", "m" (RLCostMetric order, 15 rows in schema 6), each row
 //              [nanos, count] per bucket (quiet, l0, deep, flush, multi),
 //              then the multi bucket's job count summed per unit
 //

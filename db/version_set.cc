@@ -2847,6 +2847,10 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
         // A probe whose table reopened is the reopen's time, not a probe's.
         if (get_context.rl_filter_passed) {
           RLCostSampler::Record(RLCostMetric::kProbePos, rl_cost->bucket, dt);
+          if (rl_level == 0) {
+            RLCostSampler::Record(RLCostMetric::kProbePosL0, rl_cost->bucket,
+                                  dt);
+          }
         } else {
           RLCostSampler::Record(RLCostMetric::kProbeNeg, rl_cost->bucket, dt);
           if (rl_level == 0) {

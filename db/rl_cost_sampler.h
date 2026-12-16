@@ -3,7 +3,8 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 //
-// Research fork (host log schema 5, 2026-12-15; online prices, phase 1):
+// Research fork (host log schema 5, 2026-12-15; schema 6, 2026-12-16: L0-only
+// positive-probe and run-seek subsets kProbePosL0 and kRunSeekL0):
 // sampled timings of the foreground steps the cost model prices, so a run
 // can measure its own prices instead of a separate calibration.
 //
@@ -85,7 +86,9 @@ enum class RLCostMetric : int {
                        // entries returned by them + hidden steps
   kPut = 11,           // DBImpl::WriteImpl less write delay (not stalled)
   kSetOptions = 12,    // the controller host's SetOptions
-  kCount = 13
+  kProbePosL0 = 13,    // kProbePos at L0 only (schema 6, 2026-12-16)
+  kRunSeekL0 = 14,     // kRunSeek at L0 only (schema 6, 2026-12-16)
+  kCount = 15
 };
 
 enum class RLCostOp : int { kGet = 0, kScan = 1, kPut = 2, kCount = 3 };
@@ -403,6 +406,9 @@ class RLRunSeekCostScope {
     RLCostSampler::tls_.in_run_seek = false;
     if (RLReadCounters::Get(level_, RLReadCounter::kIterReopen) == reopens0_) {
       RLCostSampler::Record(RLCostMetric::kRunSeek, scan_->bucket, dt);
+      if (level_ == 0) {
+        RLCostSampler::Record(RLCostMetric::kRunSeekL0, scan_->bucket, dt);
+      }
     }
   }
   RLRunSeekCostScope(const RLRunSeekCostScope&) = delete;

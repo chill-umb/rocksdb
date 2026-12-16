@@ -232,7 +232,7 @@ TEST_F(RLControllerHostTest, HeaderComesFirst) {
   ASSERT_FALSE(lines.empty());
   EXPECT_EQ(0u, lines[0].rfind("{\"type\":\"header\"", 0));
   // Schema 3 (D-23 §3(a), D-24 §2): the fg names and the snapshot stride.
-  EXPECT_EQ(5u, Field(lines[0], "schema"));  // schema 5, 2026-12-15
+  EXPECT_EQ(6u, Field(lines[0], "schema"));  // schema 6, 2026-12-16
   EXPECT_EQ(4u, Field(lines[0], "num_levels"));
   EXPECT_NE(std::string::npos,
             lines[0].find("\"fg\":[\"rocksdb.point.sst.probe\","

@@ -202,7 +202,7 @@ TEST_F(RLCostSamplerTest, StrideZeroIsNoOp) {
   EXPECT_TRUE(Records("cost").empty());
   const auto header = Records("header");
   ASSERT_EQ(1u, header.size());
-  EXPECT_EQ(5u, Field(header[0], "schema"));
+  EXPECT_EQ(6u, Field(header[0], "schema"));
   EXPECT_EQ(0u, Field(header[0], "cost_stride"));
   EXPECT_EQ(0u, Field(header[0], "cost_clk_ns"));  // measured only if sampling
 }
@@ -227,6 +227,8 @@ TEST_F(RLCostSamplerTest, GetNegativeVsPositiveProbes) {
   EXPECT_GT(Count(s, RLCostMetric::kProbeNegL0), 0u);
   EXPECT_EQ(Count(s, RLCostMetric::kProbeNeg),
             Count(s, RLCostMetric::kProbeNegL0));  // one L0 file only
+  EXPECT_EQ(Count(s, RLCostMetric::kProbePos),
+            Count(s, RLCostMetric::kProbePosL0));  // one L0 file only
   EXPECT_GT(Mean(s, RLCostMetric::kProbePos),
             Mean(s, RLCostMetric::kProbeNeg));
   // Every Get is sampled at stride 1, half with inner timers.
@@ -264,7 +266,8 @@ TEST_F(RLCostSamplerTest, ScanNextThinkTimeImmunity) {
   }  // the scan ends with its iterator
   const RLCostSnapshot s = DrainNow();
   EXPECT_EQ(1u, Count(s, RLCostMetric::kScanSeekTotal));
-  EXPECT_EQ(1u, Count(s, RLCostMetric::kRunSeek));  // one L0 file
+  EXPECT_EQ(1u, Count(s, RLCostMetric::kRunSeek));    // one L0 file
+  EXPECT_EQ(1u, Count(s, RLCostMetric::kRunSeekL0));  // one L0 file
   // Ten Next calls, each reaching one entry (no hidden versions).
   EXPECT_EQ(static_cast<uint64_t>(kNexts),
             Count(s, RLCostMetric::kScanSteps));
@@ -292,7 +295,8 @@ TEST_F(RLCostSamplerTest, ScanStepsCountHiddenEntries) {
     }
   }
   const RLCostSnapshot s = DrainNow();
-  EXPECT_EQ(2u, Count(s, RLCostMetric::kRunSeek));  // two L0 files
+  EXPECT_EQ(2u, Count(s, RLCostMetric::kRunSeek));    // two L0 files
+  EXPECT_EQ(2u, Count(s, RLCostMetric::kRunSeekL0));  // two L0 files
   // 20 entries returned by Next, and the 10 hidden older copies of keys
   // 10..28 stepped over on the way (the seek's first entry, key 0, is the
   // seek's).
@@ -496,7 +500,7 @@ TEST_F(RLCostSamplerTest, HostLogSchema5RoundTrip) {
   ASSERT_OK(host_log_->Stamp(db_.get(), "drain_end"));
   const auto header = Records("header");
   ASSERT_EQ(1u, header.size());
-  EXPECT_EQ(5u, Field(header[0], "schema"));
+  EXPECT_EQ(6u, Field(header[0], "schema"));
   EXPECT_EQ(1u, Field(header[0], "cost_stride"));
   EXPECT_LE(Field(header[0], "cost_clk_ns"),
             RLCostSampler::kMaxClockPairNanos);
@@ -507,7 +511,7 @@ TEST_F(RLCostSamplerTest, HostLogSchema5RoundTrip) {
     SCOPED_TRACE(line);
     EXPECT_EQ(Field(header[0], "cost_clk_ns"), Field(line, "clk_ns"));
     const auto rows = CostRows(line);
-    ASSERT_EQ(13u, rows.size());
+    ASSERT_EQ(15u, rows.size());
     for (const auto& row : rows) {
       ASSERT_EQ(11u, row.size());
     }
@@ -534,6 +538,47 @@ TEST_F(RLCostSamplerTest, HostLogSchema5RoundTrip) {
   ASSERT_GE(last_cost, 0);
   ASSERT_GT(drain_end, last_cost);
   EXPECT_LE(Field(cost.back(), "op"), Field(Records("stamp").back(), "op"));
+}
+
+// Schema 6 (2026-12-16): kProbePosL0 and kRunSeekL0 record L0-only subsets
+// while kProbePos and kRunSeek continue to record all levels.
+TEST_F(RLCostSamplerTest, L0AndDeeperLevelSplit) {
+  OpenWithHostLog(BaseOptions(), /*cost_stride=*/1);
+  // Put even keys 0..198 into L1 (via flush + manual compaction).
+  WriteEvenKeysAndFlush(100);
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  // Put key 100 plus even keys 200..398 into L0 (auto compactions disabled).
+  ASSERT_OK(Put(Key(100), std::string(100, 'l')));
+  for (int i = 100; i < 200; ++i) {
+    ASSERT_OK(Put(Key(2 * i), std::string(100, 'l')));
+  }
+  ASSERT_OK(Flush());
+  DrainNow();
+
+  // 50 hits strictly below L0's range -> deeper level (L1) probes only.
+  for (int i = 0; i < 50; ++i) {
+    EXPECT_EQ(std::string(100, 'v'), Get(Key(2 * i)));
+  }
+  // 50 hits inside L0 -> L0 positive probes only.
+  for (int i = 100; i < 150; ++i) {
+    EXPECT_EQ(std::string(100, 'l'), Get(Key(2 * i)));
+  }
+  // Seek inside both L0 [100, 398] and L1 [0, 198]: one L0 run seek and at
+  // least one deeper run seek.
+  {
+    std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+    it->Seek(Key(100));
+    ASSERT_TRUE(it->Valid());
+    it->Next();
+  }
+  const RLCostSnapshot s = DrainNow();
+  EXPECT_GT(Count(s, RLCostMetric::kProbePosL0), 0u);
+  EXPECT_GT(Count(s, RLCostMetric::kProbePos),
+            Count(s, RLCostMetric::kProbePosL0));
+  EXPECT_EQ(1u, Count(s, RLCostMetric::kRunSeekL0));
+  EXPECT_GE(Count(s, RLCostMetric::kRunSeek), 2u);
+  EXPECT_GT(Count(s, RLCostMetric::kRunSeek),
+            Count(s, RLCostMetric::kRunSeekL0));
 }
 
 }  // namespace ROCKSDB_NAMESPACE

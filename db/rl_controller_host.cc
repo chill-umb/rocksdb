@@ -371,8 +371,10 @@ Status RLHostLog::Open(const std::string& path,
   // (D-23, D-24): the fg counters, flush records, snaps and hidden steps.
   // Schema 4 (2026-11-29): file facts, merge inputs and records, the stamp
   // tree and sampled scans (the live read model's inputs). Schema 5
-  // (2026-12-15): sampled foreground timings (cost lines).
-  AppendField(&line, "schema", 5);
+  // (2026-12-15): sampled foreground timings (cost lines). Schema 6
+  // (2026-12-16): cost lines gain L0-only positive-probe and sorted-run-seek
+  // subsets (rows 13-14: kProbePosL0, kRunSeekL0).
+  AppendField(&line, "schema", 6);
   AppendField(&line, "scan_stride", RLScanSampler::Stride());
   AppendField(&line, "cost_stride", RLCostSampler::Stride());
   AppendField(&line, "cost_clk_ns", RLCostSampler::ClockPairNanos());
